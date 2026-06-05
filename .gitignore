@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+workspace/
+output/
+input/source.pdf
+input/bg_music.mp3
+config/settings.json
+graphify-out/
+.gitnexus/
+node_modules/
+.env
