@@ -35,9 +35,17 @@ def run(ocr_file: str = "workspace/ocr_raw.txt", output_file: str = "workspace/f
     with open(ocr_file, "r", encoding="utf-8") as f:
         raw_text = f.read()
     
+    api_key = config.get("nim_api_key")
+    if not api_key or api_key == "YOUR_NVIDIA_NIM_API_KEY_HERE":
+        import os
+        api_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("NIM_API_KEY")
+        
+    if not api_key:
+        raise ValueError("NVIDIA NIM API key is missing or not configured in settings.json or environment variables.")
+        
     client = OpenAI(
         base_url=config["nim_base_url"],
-        api_key=config["nim_api_key"]
+        api_key=api_key
     )
     
     user_prompt = f"""Transform this raw manhwa panel dialogue into a cinematic narration script:
@@ -48,17 +56,27 @@ def run(ocr_file: str = "workspace/ocr_raw.txt", output_file: str = "workspace/f
 
 Write the complete narration script now. Start with a strong hook."""
     
-    response = client.chat.completions.create(
-        model=config["nim_llm_model"],
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt}
-        ],
-        temperature=0.8,
-        max_tokens=2000
-    )
-    
-    script = response.choices[0].message.content.strip()
+    import time
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = client.chat.completions.create(
+                model=config["nim_llm_model"],
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.8,
+                max_tokens=2000,
+                timeout=60.0
+            )
+            script = response.choices[0].message.content.strip()
+            break
+        except Exception as e:
+            if attempt == max_retries - 1:
+                raise e
+            print(f"\n[AGENT 2] API call failed ({e}). Retrying in 5 seconds (attempt {attempt + 2}/{max_retries})...")
+            time.sleep(5)
     
     with open(output_file, "w", encoding="utf-8") as f:
         f.write(script)

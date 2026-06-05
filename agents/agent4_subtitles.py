@@ -4,8 +4,34 @@ AGENT 4: Whisper Subtitle Generator
 - Uses faster-whisper (local, no API cost)
 """
 
-from faster_whisper import WhisperModel
 import os
+import sys
+
+# Dynamic DLL path injection for faster-whisper/ctranslate2 on Windows
+if sys.platform == "win32":
+    import site
+    try:
+        paths = site.getsitepackages()
+        try:
+            paths.append(site.getusersitepackages())
+        except AttributeError:
+            pass
+            
+        for path in paths:
+            cublas_bin = os.path.join(path, "nvidia", "cublas", "bin")
+            cudnn_bin = os.path.join(path, "nvidia", "cudnn", "bin")
+            nvrtc_bin = os.path.join(path, "nvidia", "cuda_nvrtc", "bin")
+            
+            # Prepend to PATH and add to DLL directory
+            for bin_dir in [cublas_bin, cudnn_bin, nvrtc_bin]:
+                if os.path.exists(bin_dir):
+                    if bin_dir not in os.environ["PATH"]:
+                        os.environ["PATH"] = bin_dir + os.path.pathsep + os.environ["PATH"]
+                    os.add_dll_directory(bin_dir)
+    except Exception as e:
+        print(f"[AGENT 4] Warning: Failed to inject Nvidia DLL directories: {e}")
+
+from faster_whisper import WhisperModel
 
 def format_timestamp(seconds: float) -> str:
     h = int(seconds // 3600)

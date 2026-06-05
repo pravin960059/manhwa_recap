@@ -27,44 +27,62 @@ def extract_text_with_vlm(image_path: str, config: dict) -> str:
     model_name = config.get("nim_vlm_model", "meta/llama-3.2-11b-vision-instruct")
     
     if not api_key or api_key == "YOUR_NVIDIA_NIM_API_KEY_HERE":
-        raise ValueError("NVIDIA NIM API key is missing or not configured in settings.json.")
+        import os
+        api_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("NIM_API_KEY")
+        
+    if not api_key:
+        raise ValueError("NVIDIA NIM API key is missing or not configured in settings.json or environment variables.")
         
     client = OpenAI(
         base_url=base_url,
         api_key=api_key
     )
     
-    with open(image_path, "rb") as image_file:
-        base64_image = base64.b64encode(image_file.read()).decode("utf-8")
-        
-    response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "You are a professional OCR engine. Extract all readable text (dialogue, narration bubbles, sound effects) "
-                            "from this comic/manhwa panel. Maintain natural reading order. Output ONLY the extracted text "
-                            "as a simple plain text transcript. Do not include any descriptions, panel descriptions, notes, or markdown formatting."
-                        )
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/png;base64,{base64_image}"
-                        }
-                    }
-                ]
-            }
-        ],
-        max_tokens=512,
-        temperature=0.2
-    )
+    from io import BytesIO
+    from PIL import Image
     
-    return response.choices[0].message.content.strip()
+    img = Image.open(image_path).convert("RGB")
+    buffered = BytesIO()
+    img.save(buffered, format="JPEG", quality=85)
+    base64_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
+        
+    import time
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "You are a professional OCR engine. Extract all readable text (dialogue, narration bubbles, sound effects) "
+                                    "from this comic/manhwa panel. Maintain natural reading order. Output ONLY the extracted text "
+                                    "as a simple plain text transcript. Do not include any descriptions, panel descriptions, notes, or markdown formatting."
+                                )
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/jpeg;base64,{base64_image}"
+                                }
+                            }
+                        ]
+                    }
+                ],
+                max_tokens=512,
+                temperature=0.2,
+                timeout=30.0
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            if attempt == max_retries - 1:
+                raise e
+            print(f"\n[AGENT 1] API call failed ({e}). Retrying in 5 seconds (attempt {attempt + 2}/{max_retries})...")
+            time.sleep(5)
 
 def run(pdf_path: str, output_dir: str = "workspace/panels", ocr_output: str = "workspace/ocr_raw.txt"):
     print("[AGENT 1] Starting PDF extraction...")
@@ -81,10 +99,10 @@ def run(pdf_path: str, output_dir: str = "workspace/panels", ocr_output: str = "
         import easyocr
         try:
             print("[AGENT 1] Initializing EasyOCR reader with GPU support...")
-            reader = easyocr.Reader(['en'], gpu=True)
+            reader = easyocr.Reader(['en'], gpu=True, verbose=False)
         except Exception as e:
             print(f"[AGENT 1] GPU EasyOCR Reader initialization failed ({e}). Falling back to CPU...")
-            reader = easyocr.Reader(['en'], gpu=False)
+            reader = easyocr.Reader(['en'], gpu=False, verbose=False)
             
     all_text = []
     panel_paths = []
@@ -92,8 +110,9 @@ def run(pdf_path: str, output_dir: str = "workspace/panels", ocr_output: str = "
     for page_num in tqdm(range(len(doc)), desc="Extracting panels"):
         page = doc[page_num]
         
-        # Render at 300 DPI for sharp output
-        mat = fitz.Matrix(300 / 72, 300 / 72)
+        # Render page as image (DPI can be configured; default to 150 for memory efficiency)
+        dpi = config.get("pdf_dpi", 150)
+        mat = fitz.Matrix(dpi / 72, dpi / 72)
         pix = page.get_pixmap(matrix=mat)
         
         panel_name = f"panel_{str(page_num + 1).zfill(3)}.png"
