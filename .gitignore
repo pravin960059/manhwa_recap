@@ -9,3 +9,15 @@ graphify-out/
 .gitnexus/
 node_modules/
 .env
+# OAuth / API credentials
+client_secret*.json
+token*.json
+credentials.json
+service_account*.json
+oauth*.json
+*.pem
+*.key
+
+# Temp files
+_patch_*.py
+temp_*/

@@ -51,9 +51,6 @@ def run_tests():
     api_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("NIM_API_KEY")
     if api_key:
         print("[TEST] Loaded NVIDIA_API_KEY from environment variables.")
-        config["nim_api_key"] = api_key
-        with open(config_path, "w") as f:
-            json.dump(config, f, indent=2)
             
     # Import agents
     from agents import agent1_extractor, agent2_scriptwriter, agent3_voice, agent4_subtitles, agent5_compiler
