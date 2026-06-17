@@ -13,3 +13,8 @@ requests>=2.31.0
 google-api-python-client>=2.130.0
 google-auth-oauthlib>=1.2.0
 google-auth-httplib2>=0.2.0
+
+rapidocr-onnxruntime>=1.3.16
+tenacity>=8.2.3
+langgraph>=0.0.26
+langchain-community>=0.0.25

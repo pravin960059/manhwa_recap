@@ -1,120 +1,112 @@
-"""AGENT 4: Whisper Subtitle Generator
-Transcribes narration.mp3 -> subtitles.srt (frame-accurate timestamps)
-Uses faster-whisper (local, no API cost)
 """
-import json
+AGENT 4: Subtitle Generator - v2
+- Generates Advanced SubStation Alpha (.ass) format subtitles
+- Writes .ass format directly (no library dependency for building)
+- Adds style and color based on `emotion_tag`
+"""
 import os
-import sys
-
-from agents.cuda_path_setup import inject_cuda_dlls
-inject_cuda_dlls()
-
-from agents.common import get_workspace_dir  # noqa: E402
+import json
+from pydub import AudioSegment
 
 
-def format_timestamp(seconds):
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int((seconds % 1) * 1000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+ASS_HEADER = """[Script Info]
+Title: Manhwa Recap Subtitles
+ScriptType: v4.00+
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: Intense,Impact,28,&H003232FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,10,10,25,1
+Style: Whisper,Arial,20,&H00C8C8C8,&H000000FF,&H00000000,&H80000000,0,-1,0,0,100,100,0,0,1,1,1,2,10,10,20,1
+Style: Dramatic,Georgia,26,&H0000D7FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,22,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
 
 
-def get_word_timing_path(audio_file):
-    base, _ = os.path.splitext(audio_file)
-    return f"{base}.words.json"
+def ms_to_ass_time(ms: float) -> str:
+    """Convert milliseconds to ASS time format: H:MM:SS.cc"""
+    total_seconds = ms / 1000.0
+    hours = int(total_seconds // 3600)
+    minutes = int((total_seconds % 3600) // 60)
+    seconds = total_seconds % 60
+    centiseconds = int((seconds % 1) * 100)
+    seconds = int(seconds)
+    return f"{hours}:{minutes:02d}:{seconds:02d}.{centiseconds:02d}"
 
 
-def build_srt_from_word_timings(word_timings):
-    segments = []
-    current_words = []
-    current_start = None
-    current_end = None
+def get_style_for_emotion(emotion: str) -> str:
+    if emotion in ["INTENSE", "EXCITED", "SINISTER"]:
+        return "Intense"
+    elif emotion in ["WHISPER", "SORROWFUL"]:
+        return "Whisper"
+    elif emotion in ["DRAMATIC_PAUSE"]:
+        return "Dramatic"
+    return "Default"
 
-    for word in word_timings:
-        text = word.get("text", "").strip()
+
+def generate_subtitles(script_json: str, audio_dir: str, output_ass: str):
+    os.makedirs(os.path.dirname(output_ass), exist_ok=True)
+
+    with open(script_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    script = data.get("script", [])
+
+    lines = []
+    current_time_ms = 0.0
+
+    for i, panel in enumerate(script):
+        if panel.get("skip"):
+            continue
+
+        text = panel.get("narration", "").strip()
         if not text:
             continue
-        start = float(word.get("offset", 0.0))
-        end = start + float(word.get("duration", 0.0))
-        if current_start is None:
-            current_start = start
-        current_words.append(text)
-        current_end = end
 
-        joined = " ".join(current_words)
-        should_flush = (
-            len(current_words) >= 8
-            or (current_end - current_start) >= 4.0
-            or text.endswith((".", "!", "?", ",", ";", ":"))
-        )
-        if should_flush:
-            segments.append((current_start, current_end, joined))
-            current_words = []
-            current_start = None
-            current_end = None
+        emotion = panel.get("emotion_tag", "CALM")
+        style_name = get_style_for_emotion(emotion)
 
-    if current_words and current_start is not None and current_end is not None:
-        segments.append((current_start, current_end, " ".join(current_words)))
+        # Get audio duration
+        audio_file = os.path.join(audio_dir, f"audio_{i:04d}.wav")
+        duration_ms = 2000  # Default fallback
+        if os.path.exists(audio_file):
+            try:
+                audio = AudioSegment.from_file(audio_file)
+                duration_ms = len(audio)
+            except Exception:
+                pass
 
-    srt_lines = []
-    for i, (start, end, text) in enumerate(segments, start=1):
-        srt_lines.append(f"{i}\n{format_timestamp(start)} --> {format_timestamp(end)}\n{text}\n")
-    return "\n".join(srt_lines)
+        start_time = ms_to_ass_time(current_time_ms)
+        end_time = ms_to_ass_time(current_time_ms + duration_ms)
 
+        # Escape special .ass characters
+        safe_text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        # Replace newlines with \N for .ass format
+        safe_text = safe_text.replace("\n", "\\N")
 
-def run(audio_file=None, output_file=None):
-    from faster_whisper import WhisperModel
-    print("[AGENT 4] Generating subtitles with Whisper...")
-    workspace_dir = get_workspace_dir()
-    if not audio_file:
-        audio_file = os.path.join(workspace_dir, "narration.mp3")
-    if not output_file:
-        output_file = os.path.join(workspace_dir, "subtitles.srt")
-    if os.path.exists(output_file) and os.path.getsize(output_file) > 10:
-        print(f"[AGENT 4] Subtitles already generated at {output_file}. Skipping.")
-        return output_file
+        line = f"Dialogue: 0,{start_time},{end_time},{style_name},,0,0,0,,{safe_text}"
+        lines.append(line)
 
-    out_dir = os.path.dirname(output_file)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+        current_time_ms += duration_ms
 
-    word_timing_path = get_word_timing_path(audio_file)
-    if os.path.exists(word_timing_path) and os.path.getsize(word_timing_path) > 10:
-        print("[AGENT 4] Found Edge-TTS word timings. Building subtitles without Whisper...")
-        with open(word_timing_path, "r", encoding="utf-8") as f:
-            word_timings = json.load(f)
-        subtitle_text = build_srt_from_word_timings(word_timings)
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(subtitle_text)
-        print(f"[AGENT 4] Subtitles saved from word timings -> {output_file}")
-        return output_file
+    with open(output_ass, "w", encoding="utf-8-sig") as f:
+        f.write(ASS_HEADER)
+        f.write("\n".join(lines))
+        f.write("\n")
 
-    print("[AGENT 4] Initializing WhisperModel on CUDA...")
-    try:
-        model = WhisperModel("small", device="cuda", compute_type="float16")
-    except Exception as e:
-        print(f"[AGENT 4] GPU initialization failed ({e}). Running on CPU...")
-        model = WhisperModel("small", device="cpu", compute_type="int8")
-
-    segments, info = model.transcribe(audio_file, beam_size=5, vad_filter=True, chunk_length=30)
-    srt_lines = []
-    for i, segment in enumerate(segments, start=1):
-        start = format_timestamp(segment.start)
-        end = format_timestamp(segment.end)
-        text = segment.text.strip()
-        srt_lines.append(f"{i}\n{start} --> {end}\n{text}\n")
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(srt_lines))
-    print(f"[AGENT 4] Subtitles saved -> {output_file}")
-    return output_file
+    print(f"[AGENT 4] Generated {len(lines)} styled subtitle events -> {output_ass}")
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Generate subtitles")
-    parser.add_argument("--audio", default=None, help="Audio path")
-    parser.add_argument("--output", default=None, help="Output subtitles path")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--script", required=True)
+    parser.add_argument("--audio-dir", required=True)
+    parser.add_argument("--out-ass", required=True)
     args = parser.parse_args()
-    run(audio_file=args.audio, output_file=args.output)
+    generate_subtitles(args.script, args.audio_dir, args.out_ass)

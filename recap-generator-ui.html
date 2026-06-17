@@ -1,0 +1,924 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Manhwa Recap Generator</title>
+<style>
+  :root {
+    --bg: oklch(20% 0.01 240);
+    --bg-dark: oklch(16% 0.01 240);
+    --surface: oklch(24% 0.015 240);
+    --surface-hover: oklch(27% 0.015 240);
+    --fg: oklch(98% 0 0);
+    --muted: oklch(70% 0.01 240);
+    --border: oklch(32% 0.015 240);
+    
+    --accent: oklch(75% 0.13 165);
+    --accent-dark: oklch(65% 0.13 165);
+    --accent-bg: oklch(75% 0.13 165 / 0.1);
+    
+    --success: oklch(70% 0.15 140);
+    --warning: oklch(75% 0.15 50);
+    --danger: oklch(65% 0.15 20);
+    --info: oklch(70% 0.1 220);
+
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* SVG Icons */
+  svg { display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---------------- Layout ---------------- */
+  .sidebar {
+    width: 240px;
+    background: var(--bg-dark);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    position: relative;
+  }
+
+  /* ---------------- Sidebar ---------------- */
+  .brand {
+    height: 72px;
+    display: flex;
+    align-items: center;
+    padding: 0 24px;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    color: var(--fg);
+    gap: 8px;
+  }
+  .brand svg { fill: var(--accent); stroke: none; width: 24px; height: 24px; }
+  .brand span { color: var(--accent); }
+  
+  .nav-group {
+    padding: 24px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .nav-group.mt-auto { margin-top: auto; padding-top: 24px; border-top: 1px solid var(--border); }
+  
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    color: var(--muted);
+    text-decoration: none;
+    font-weight: 500;
+    font-size: 14px;
+    transition: all 0.2s;
+  }
+  .nav-item svg { width: 18px; height: 18px; }
+  .nav-item:hover {
+    color: var(--fg);
+    background: var(--surface);
+  }
+  .nav-item.active {
+    color: var(--accent);
+    background: var(--accent-bg);
+    border: 1px solid oklch(75% 0.13 165 / 0.2);
+  }
+
+  /* ---------------- Header ---------------- */
+  .header {
+    height: 72px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 32px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(90deg, var(--bg) 0%, rgba(26,29,36,0.85) 100%), 
+                url('https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=2000') center/cover no-repeat;
+    flex-shrink: 0;
+  }
+  .header-title {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.3px;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .search-box {
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 6px 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+  }
+  .search-box svg { width: 16px; height: 16px; }
+  .search-box input {
+    background: transparent;
+    border: none;
+    color: var(--fg);
+    outline: none;
+    width: 140px;
+    font-size: 13px;
+    font-family: var(--font-sans);
+  }
+  .search-box input::placeholder { color: var(--muted); }
+  
+  .notifications {
+    position: relative;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .notifications svg { width: 20px; height: 20px; }
+  .badge-dot {
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    width: 8px;
+    height: 8px;
+    background: var(--danger);
+    border-radius: 50%;
+    border: 2px solid var(--bg-dark);
+  }
+  
+  .user-profile {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+  }
+  .avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .user-info { display: flex; align-items: center; gap: 8px; }
+  .user-name { font-weight: 500; font-size: 14px; }
+  .pro-badge {
+    background: var(--success);
+    color: #000;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+  }
+  .dropdown-icon { width: 16px; height: 16px; color: var(--muted); }
+
+  /* ---------------- Content Area ---------------- */
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 32px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 380px;
+    gap: 32px;
+    align-items: start;
+  }
+
+  /* ---------------- Toolbar ---------------- */
+  .toolbar {
+    grid-column: 1 / -1;
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 16px;
+  }
+  .project-select {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 16px 8px 8px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+    min-width: 260px;
+  }
+  .project-thumb {
+    width: 36px;
+    height: 36px;
+    border-radius: 6px;
+    object-fit: cover;
+  }
+  .project-meta { flex: 1; }
+  .project-title { font-size: 14px; font-weight: 600; }
+  .project-status { font-size: 12px; color: var(--accent); display: flex; align-items: center; gap: 6px; }
+  .project-status::before { content: ''; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; }
+  .project-status span { color: var(--muted); margin-left: -2px; }
+  
+  .filter-tabs {
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    padding: 4px;
+    margin-left: auto;
+  }
+  .filter-tab {
+    padding: 6px 16px;
+    border-radius: 6px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .filter-tab.active { background: var(--surface-hover); color: var(--accent); }
+
+  /* ---------------- Section Headers ---------------- */
+  .section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+  .section-title h2 {
+    font-size: 16px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .step-badge {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .section-meta {
+    font-size: 13px;
+    color: var(--accent);
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* ---------------- Left Column (Grid) ---------------- */
+  .left-col {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+  .chapters-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 16px;
+  }
+  .chapter-card {
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: all 0.2s;
+    user-select: none;
+  }
+  .chapter-card:hover { border-color: var(--muted); }
+  .chapter-card.selected {
+    border-color: var(--accent);
+    background: linear-gradient(180deg, var(--accent-bg) 0%, var(--bg-dark) 60%);
+  }
+  
+  .card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 500;
+    font-size: 13px;
+  }
+  .checkbox {
+    width: 16px;
+    height: 16px;
+    border: 1px solid var(--muted);
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+  }
+  .chapter-card.selected .checkbox {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .checkbox svg { width: 10px; height: 10px; stroke: var(--bg-dark); stroke-width: 3; display: none; }
+  .chapter-card.selected .checkbox svg { display: block; }
+
+  .card-thumb {
+    width: 100%;
+    height: 80px;
+    border-radius: 6px;
+    position: relative;
+    overflow: hidden;
+    background: #000;
+  }
+  .card-thumb img { width: 100%; height: 100%; object-fit: cover; opacity: 0.85; }
+  
+  .card-pill {
+    position: absolute;
+    bottom: 6px;
+    right: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 12px;
+    background: rgba(0,0,0,0.7);
+    backdrop-filter: blur(4px);
+    border: 1px solid rgba(255,255,255,0.1);
+  }
+  .card-pill.ready { color: var(--accent); border-color: var(--accent); }
+  .card-pill.processing { color: var(--warning); border-color: oklch(75% 0.15 50 / 0.5); }
+  .card-pill.selected { color: var(--accent); }
+
+  .card-details { font-size: 12px; line-height: 1.4; }
+  .card-details .title-row { color: var(--muted); }
+  .card-details .title-row span { color: var(--fg); }
+  .card-details .date-row { color: var(--muted); font-size: 11px; }
+
+  /* ---------------- Right Column (Forms & Process) ---------------- */
+  .right-col {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+  .panel {
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+  }
+  
+  .form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .form-label { font-size: 14px; font-weight: 500; }
+  .form-input {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    color: var(--fg);
+    font-size: 13px;
+    font-family: var(--font-sans);
+    outline: none;
+  }
+  .form-input:focus { border-color: var(--accent); }
+  
+  .btn-row {
+    display: flex;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .btn {
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    flex: 1;
+    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  .btn-outline {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .btn-outline:hover { background: var(--accent-bg); }
+  .btn-primary {
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    color: var(--bg-dark);
+  }
+  .btn-primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
+  
+  .status-message {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--success);
+    background: oklch(70% 0.15 140 / 0.1);
+    padding: 8px 12px;
+    border-radius: 6px;
+  }
+  .status-message svg { width: 16px; height: 16px; flex-shrink: 0; }
+
+  /* ---------------- Floating Progress Panel ---------------- */
+  .floating-progress {
+    position: absolute;
+    bottom: 32px;
+    right: 32px;
+    width: 680px;
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 24px 48px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.05);
+    display: flex;
+    flex-direction: column;
+    z-index: 100;
+  }
+  .fp-header {
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .fp-header h2 { font-size: 15px; font-weight: 600; }
+  .fp-body { padding: 24px; }
+  
+  .progress-master { margin-bottom: 24px; }
+  .pm-title {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .pm-title span { color: var(--accent); }
+  .pm-track {
+    height: 8px;
+    background: var(--surface);
+    border-radius: 4px;
+    overflow: hidden;
+    margin-bottom: 8px;
+  }
+  .pm-fill {
+    height: 100%;
+    background: var(--accent);
+    width: 48%;
+    border-radius: 4px;
+  }
+  .pm-desc { font-size: 12px; color: var(--muted); }
+
+  .fp-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+  .fp-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+  .fp-card.active { border-color: var(--accent); }
+  .fp-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 500;
+    margin-bottom: 12px;
+  }
+  .fp-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 10px;
+    font-weight: 600;
+    margin-bottom: 16px;
+    width: fit-content;
+  }
+  .fp-pill.completed { background: oklch(70% 0.15 140 / 0.15); color: var(--success); }
+  .fp-pill.processing { background: oklch(75% 0.15 50 / 0.15); color: var(--warning); }
+  .fp-pill.scraping { background: oklch(70% 0.1 220 / 0.15); color: var(--info); }
+  .fp-pill.pending { background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
+  
+  .fp-stats { display: flex; flex-direction: column; gap: 6px; font-size: 11px; flex: 1; }
+  .fp-stat-row { display: flex; justify-content: space-between; }
+  .fp-stat-row .label { color: var(--muted); }
+  .fp-stat-row .val { font-family: var(--font-mono); }
+  
+  .fp-action-link {
+    color: var(--accent);
+    font-size: 11px;
+    text-decoration: none;
+    margin-top: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fp-status-text {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 12px;
+  }
+
+  .fp-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+  }
+  .btn-danger {
+    background: transparent;
+    border: 1px solid var(--danger);
+    color: var(--danger);
+  }
+  .btn-danger:hover { background: oklch(65% 0.15 20 / 0.1); }
+  .btn-secondary {
+    background: transparent;
+    border: 1px solid var(--muted);
+    color: var(--fg);
+  }
+  .btn-secondary:hover { background: var(--surface); border-color: var(--fg); }
+
+</style>
+</head>
+<body>
+
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg>
+      RECAP <span>AI</span>
+    </div>
+    
+    <nav class="nav-group">
+      <a href="#" class="nav-item">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+        Dashboard
+      </a>
+      <a href="#" class="nav-item">
+        <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        Project Library
+      </a>
+      <a href="#" class="nav-item active">
+        <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+        Create Recap
+      </a>
+      <a href="#" class="nav-item">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        History
+      </a>
+    </nav>
+    
+    <nav class="nav-group mt-auto">
+      <a href="#" class="nav-item">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Settings
+      </a>
+      <a href="#" class="nav-item">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        Support
+      </a>
+    </nav>
+  </aside>
+
+  <!-- Main Content -->
+  <main class="main">
+    
+    <!-- Header -->
+    <header class="header">
+      <h1 class="header-title">AI Manhwa Recap Generator</h1>
+      <div class="header-actions">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" placeholder="Search">
+        </div>
+        <div class="notifications">
+          <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <div class="badge-dot"></div>
+        </div>
+        <div class="user-profile">
+          <div class="avatar">
+            <img src="https://images.unsplash.com/photo-1599566150163-29194dcaad36?auto=format&fit=crop&q=80&w=100&h=100" alt="Avatar">
+          </div>
+          <div class="user-info">
+            <span class="user-name">Alex R.</span>
+            <span class="pro-badge">Pro</span>
+          </div>
+          <svg class="dropdown-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <!-- Scrollable Area -->
+    <div class="content">
+      
+      <!-- Toolbar Full Width -->
+      <div class="toolbar">
+        <div class="project-select">
+          <img src="https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&q=80&w=100&h=100" class="project-thumb" alt="Thumb">
+          <div class="project-meta">
+            <div class="project-title">Solo Leveling</div>
+            <div class="project-status">Ongoing <span>• 178</span></div>
+          </div>
+          <svg class="dropdown-icon" viewBox="0 0 24 24" style="width:16px; margin-left: auto;"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+        
+        <div class="search-box" style="background: var(--surface);">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" placeholder="Search Chapter #">
+        </div>
+        
+        <div class="filter-tabs">
+          <div class="filter-tab active">All Chapters</div>
+          <div class="filter-tab">Selected</div>
+          <div class="filter-tab">Generated</div>
+        </div>
+      </div>
+
+      <!-- Left Column (Grid) -->
+      <div class="left-col">
+        <div class="section-title">
+          <h2><span class="step-badge">1</span> Select Chapters (Grid Selection)</h2>
+          <span class="section-meta">4 Chapters Selected <svg viewBox="0 0 24 24" style="width:14px; display:inline-block;"><polyline points="6 9 12 15 18 9"/></svg></span>
+        </div>
+
+        <div class="chapters-grid">
+          <!-- Card Unselected -->
+          <div class="chapter-card">
+            <div class="card-header">Ch 160 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 160"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Unselected -->
+          <div class="chapter-card">
+            <div class="card-header">Ch 161 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 161"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Unselected -->
+          <div class="chapter-card">
+            <div class="card-header">Ch 162 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 162"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Selected -->
+          <div class="chapter-card selected">
+            <div class="card-header">Ch 162 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 162"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Selected Processing -->
+          <div class="chapter-card selected">
+            <div class="card-header">Ch 163 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb">
+              <img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 163">
+              <div class="card-pill processing">Processing</div>
+            </div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Unselected -->
+          <div class="chapter-card">
+            <div class="card-header">Ch 164 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 164"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Selected Ready -->
+          <div class="chapter-card selected">
+            <div class="card-header">Ch 165 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb">
+              <img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 165">
+              <div class="card-pill ready">Recap Ready</div>
+            </div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Selected</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Selected Processing -->
+          <div class="chapter-card selected">
+            <div class="card-header">Ch 166 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb">
+              <img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 166">
+              <div class="card-pill processing">Processing</div>
+            </div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Selected</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <!-- Card Selected Normal -->
+          <div class="chapter-card selected">
+            <div class="card-header">Ch 167 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb">
+              <img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 167">
+              <div class="card-pill selected">Selected</div>
+            </div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Selected</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          
+          <!-- Remaining placeholder rows -->
+          <div class="chapter-card">
+            <div class="card-header">Ch 168 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 168"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Solo Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <div class="chapter-card">
+            <div class="card-header">Ch 169-170 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 169"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <div class="chapter-card">
+            <div class="card-header">Ch 160-172 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 172"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <div class="chapter-card">
+            <div class="card-header">Ch 162-173 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 173"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+          <div class="chapter-card">
+            <div class="card-header">Ch 163-174 <div class="checkbox"><svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="card-thumb"><img src="https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&q=80&w=300&h=150" alt="Ch 174"></div>
+            <div class="card-details">
+              <div class="title-row">Titles: <span>Leveling</span></div>
+              <div class="date-row">Date: Aug 12, 2021</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column -->
+      <div class="right-col">
+        <div class="section-title">
+          <h2><span class="step-badge">2</span> Input Source URL & Scrape</h2>
+        </div>
+
+        <div class="panel">
+          <div class="form-group">
+            <label class="form-label">Enter Manhwa Chapter URL</label>
+            <input type="text" class="form-input" value="https://manhwatop.com/manga/solo-leveling/chapter-16">
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-outline">Verify URL</button>
+            <button class="btn btn-primary">Fetch Chapter Data</button>
+          </div>
+          <div class="status-message">
+            <svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            URL Valid: Fetching Chapter 165 Content
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Floating Progress Panel -->
+    <div class="floating-progress">
+      <div class="fp-header">
+        <span class="step-badge">3</span> 
+        <h2>Recap & Video Generation Progress</h2>
+      </div>
+      
+      <div class="fp-body">
+        <div class="progress-master">
+          <div class="pm-title">
+            <div>Generating Recaps (4 Chapters) - <span>Active</span></div>
+          </div>
+          <div class="pm-track">
+            <div class="pm-fill"></div>
+          </div>
+          <div class="pm-desc">Total Progress: 48% (Scraping/Summarizing)</div>
+        </div>
+
+        <div class="fp-grid">
+          <!-- Card 1 -->
+          <div class="fp-card active">
+            <div class="fp-card-head">Chapter 165 <div class="checkbox" style="background:var(--accent); border-color:var(--accent);"><svg viewBox="0 0 24 24" style="display:block; stroke:var(--bg-dark);"><polyline points="20 6 9 17 4 12"/></svg></div></div>
+            <div class="fp-pill completed">Completed</div>
+            <div class="fp-stats">
+              <div class="fp-stat-row"><span class="label">Scraping:</span><span class="val">100%</span></div>
+              <div class="fp-stat-row"><span class="label">AI Summary:</span><span class="val">100%</span></div>
+              <div class="fp-stat-row"><span class="label">Video Gen:</span><span class="val">0% - Ready</span></div>
+            </div>
+            <a href="#" class="fp-action-link">View Recap / Generate Video</a>
+          </div>
+
+          <!-- Card 2 -->
+          <div class="fp-card active" style="border-color: var(--warning);">
+            <div class="fp-card-head">Chapter 166 <div class="checkbox"></div></div>
+            <div class="fp-pill processing">Processing</div>
+            <div class="fp-stats">
+              <div class="fp-stat-row"><span class="label">Scraping:</span><span class="val">100%</span></div>
+              <div class="fp-stat-row"><span class="label">AI Summary:</span><span class="val">65%</span></div>
+              <div class="fp-stat-row"><span class="label">Video Gen:</span><span class="val">0%</span></div>
+            </div>
+            <div class="fp-status-text">AI Script Generation ...</div>
+          </div>
+
+          <!-- Card 3 -->
+          <div class="fp-card">
+            <div class="fp-card-head">Chapter 167 <div class="checkbox"></div></div>
+            <div class="fp-pill scraping">Scraping...</div>
+            <div class="fp-stats">
+              <div class="fp-stat-row"><span class="label">Scraping:</span><span class="val">25%</span></div>
+              <div class="fp-stat-row"><span class="label">AI Summary:</span><span class="val">0%</span></div>
+              <div class="fp-stat-row"><span class="label">Video Gen:</span><span class="val">0%</span></div>
+            </div>
+            <div class="fp-status-text">Fetching Pages (12/48)</div>
+          </div>
+
+          <!-- Card 4 -->
+          <div class="fp-card" style="opacity: 0.7;">
+            <div class="fp-card-head">Chapter 168 <div class="checkbox"></div></div>
+            <div class="fp-pill pending">Pending</div>
+            <div class="fp-stats">
+              <div class="fp-status-text" style="margin-top:0;">Queued</div>
+            </div>
+            <div style="flex:1; display:flex; align-items:center; justify-content:center; opacity:0.1;">
+              <svg viewBox="0 0 24 24" width="40" height="40" stroke="var(--fg)"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+            </div>
+          </div>
+        </div>
+
+        <div class="fp-footer">
+          <button class="btn btn-danger">Cancel All</button>
+          <button class="btn btn-secondary">Edit Scripts</button>
+          <button class="btn btn-primary">Start Video Generation</button>
+        </div>
+      </div>
+    </div>
+
+  </main>
+
+</body>
+</html>

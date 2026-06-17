@@ -21,3 +21,20 @@ oauth*.json
 # Temp files
 _patch_*.py
 temp_*/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env/
+
+# Media files
+*.mp4
+*.mp3
+*.wav
+*.avi
+*.mkv
+
+# IDEs
+.vscode/
+.idea/

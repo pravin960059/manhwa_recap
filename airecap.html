@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Recap AI - Manhwa Recap Generator</title>
+    <style>
+        :root {
+            --bg-base: #0f1319;
+            --bg-surface: #161b22;
+            --bg-card: #1d242e;
+            --bg-card-selected: #1b2f35;
+            --text-main: #f0f6fc;
+            --text-muted: #8b949e;
+            --accent-teal: #14b8a6;
+            --accent-teal-glow: rgba(20, 184, 166, 0.15);
+            --accent-orange: #f59e0b;
+            --border-color: #2d3748;
+            --sidebar-width: 240px;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg-base);
+            color: var(--text-main);
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* --- SIDEBAR NAVIGATION --- */
+        .sidebar {
+            width: var(--sidebar-width);
+            background-color: var(--bg-surface);
+            border-right: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 24px 16px;
+        }
+
+        .logo-area {
+            font-size: 1.25rem;
+            font-weight: 800;
+            letter-spacing: 1px;
+            color: var(--text-main);
+            margin-bottom: 32px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .logo-area span {
+            color: var(--accent-teal);
+        }
+
+        .nav-links {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            flex-grow: 1;
+        }
+
+        .nav-item a {
+            display: flex;
+            align-items: center;
+            padding: 12px 16px;
+            color: var(--text-muted);
+            text-decoration: none;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            font-weight: 500;
+            transition: all 0.2s ease;
+        }
+
+        .nav-item.active a, .nav-item a:hover {
+            color: var(--text-main);
+            background-color: rgba(255, 255, 255, 0.05);
+        }
+
+        .nav-item.active a {
+            background-color: rgba(20, 184, 166, 0.1);
+            color: var(--accent-teal);
+            border-left: 3px solid var(--accent-teal);
+        }
+
+        /* --- MAIN WRAPPER --- */
+        .main-wrapper {
+            flex-grow: 1;
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+        }
+
+        /* --- TOP HEADER --- */
+        .top-header {
+            background-color: var(--bg-surface);
+            border-bottom: 1px solid var(--border-color);
+            padding: 16px 32px;
+            display: flex;
+            justify-content: flex-end;
+            align-items: center;
+            gap: 24px;
+        }
+
+        .search-bar {
+            background-color: var(--bg-base);
+            border: 1px solid var(--border-color);
+            padding: 8px 16px;
+            border-radius: 20px;
+            color: var(--text-main);
+            width: 260px;
+            outline: none;
+        }
+
+        .user-profile {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            cursor: pointer;
+        }
+
+        .avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: linear-gradient(45deg, #14b8a6, #3b82f6);
+        }
+
+        /* --- WORKSPACE CONTENT --- */
+        .content-container {
+            padding: 32px;
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 24px;
+            align-items: start;
+        }
+
+        .page-title-block {
+            grid-column: span 2;
+            margin-bottom: 16px;
+        }
+
+        .page-title-block h1 {
+            font-size: 1.75rem;
+            font-weight: 700;
+            margin-bottom: 16px;
+        }
+
+        /* Filter Row controls */
+        .filter-row {
+            display: flex;
+            gap: 16px;
+            align-items: center;
+            background: var(--bg-surface);
+            padding: 12px;
+            border-radius: 12px;
+            border: 1px solid var(--border-color);
+        }
+
+        .dropdown-select {
+            background: var(--bg-card);
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            padding: 8px 12px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        /* --- LEFT SIDE: GRID SELECTION --- */
+        .panel-section {
+            background-color: var(--bg-surface);
+            border: 1px solid var(--border-color);
+            border-radius: 16px;
+            padding: 24px;
+        }
+
+        .section-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+
+        .section-title {
+            font-size: 1.1rem;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .section-title span.step-num {
+            background-color: #2d3748;
+            border-radius: 50%;
+            width: 24px;
+            height: 24px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.8rem;
+        }
+
+        .chapter-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+            gap: 16px;
+            max-height: 600px;
+            overflow-y: auto;
+            padding-right: 8px;
+        }
+
+        /* Chapter Card Component */
+        .chapter-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 12px;
+            cursor: pointer;
+            position: relative;
+            transition: all 0.2s ease;
+        }
+
+        .chapter-card:hover {
+            border-color: var(--text-muted);
+        }
+
+        .chapter-card.selected {
+            background-color: var(--bg-card-selected);
+            border-color: var(--accent-teal);
+            box-shadow: 0 0 12px var(--accent-teal-glow);
+        }
+
+        .card-thumbnail {
+            width: 100%;
+            height: 90px;
+            background: linear-gradient(135deg, #1e293b, #0f172a);
+            border-radius: 6px;
+            margin-bottom: 10px;
+            position: relative;
+            overflow: hidden;
+        }
+
+        /* Image representation placeholder */
+        .card-thumbnail::before {
+            content: "Manhwa Art";
+            position: absolute;
+            font-size: 0.75rem;
+            color: rgba(255,255,255,0.15);
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+        }
+
+        .card-header-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 6px;
+        }
+
+        .chapter-label {
+            font-weight: 600;
+            font-size: 0.9rem;
+        }
+
+        .card-meta {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            line-height: 1.4;
+        }
+
+        /* Badges */
+        .badge {
+            position: absolute;
+            top: 18px;
+            right: 18px;
+            font-size: 0.65rem;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-weight: bold;
+        }
+        .badge.ready { background-color: #065f46; color: #34d399; }
+        .badge.processing { background-color: #78350f; color: #fbbf24; }
+
+        /* --- RIGHT SIDE: CONTROLS & PROGRESS --- */
+        .right-column-pane {
+            display: flex;
+            flex-direction: column;
+            gap: 24px;
+        }
+
+        /* URL Downloader Scraper Box */
+        .url-box {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .input-group {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .input-group label {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+
+        .url-input {
+            background-color: var(--bg-base);
+            border: 1px solid var(--border-color);
+            padding: 12px;
+            border-radius: 8px;
+            color: var(--text-main);
+            font-size: 0.9rem;
+        }
+
+        .btn-row {
+            display: flex;
+            gap: 12px;
+        }
+
+        .btn {
+            flex: 1;
+            padding: 10px 16px;
+            border-radius: 8px;
+            font-size: 0.88rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: opacity 0.2s;
+        }
+
+        .btn:hover { opacity: 0.9; }
+        .btn-secondary { background-color: #2d3748; color: var(--text-main); }
+        .btn-primary { background-color: var(--accent-teal); color: #000; }
+        .btn-action { background-color: #2563eb; color: white; width: 100%; margin-top: 12px;}
+
+        .status-text {
+            font-size: 0.8rem;
+            color: #34d399;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        /* Video Generation Tracking System */
+        .progress-box {
+            margin-top: 8px;
+        }
+
+        .overall-progress-bar {
+            width: 100%;
+            height: 6px;
+            background-color: #2d3748;
+            border-radius: 3px;
+            margin: 12px 0;
+            overflow: hidden;
+        }
+
+        .progress-fill {
+            height: 100%;
+            width: 48%;
+            background-color: var(--accent-teal);
+        }
+
+        .backend-queue-list {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            margin-top: 16px;
+            max-height: 280px;
+            overflow-y: auto;
+        }
+
+        .queue-item {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 12px;
+        }
+
+        .queue-item-header {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.85rem;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
+        .sub-step {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            margin-bottom: 4px;
+        }
+
+        .sub-step .status { color: var(--text-main); }
+        .sub-step.active .status { color: var(--accent-orange); }
+        .sub-step.done .status { color: var(--accent-teal); }
+    </style>
+</head>
+<body>
+
+    <aside class="sidebar">
+        <div>
+            <div class="logo-area">
+                RECAP <span>AI</span>
+            </div>
+            <ul class="nav-links">
+                <li class="nav-item"><a href="#">Dashboard</a></li>
+                <li class="nav-item"><a href="#">Project Library</a></li>
+                <li class="nav-item active"><a href="#">Create Recap</a></li>
+                <li class="nav-item"><a href="#">History</a></li>
+                <li class="nav-item"><a href="#">Settings</a></li>
+            </ul>
+        </div>
+        <div class="nav-links">
+            <li class="nav-item"><a href="#">Support</a></li>
+        </div>
+    </aside>
+
+    <div class="main-wrapper">
+        
+        <header class="top-header">
+            <input type="text" class="search-bar" placeholder="Search projects...">
+            <div class="user-profile">
+                <div class="avatar"></div>
+                <span>Alex R.</span>
+            </div>
+        </header>
+
+        <main class="content-container">
+            
+            <div class="page-title-block">
+                <h1>AI Manhwa Recap Generator</h1>
+                <div class="filter-row">
+                    <select class="dropdown-select">
+                        <option>Solo Leveling (Ongoing)</option>
+                        <option>Tower of God</option>
+                    </select>
+                    <input type="text" class="search-bar" style="width:200px" placeholder="Search Chapter #">
+                </div>
+            </div>
+
+            <section class="panel-section">
+                <div class="section-header">
+                    <div class="section-title">
+                        <span class="step-num">1</span> Select Chapters (Grid Selection)
+                    </div>
+                    <span style="color: var(--accent-teal); font-size: 0.9rem;">4 Chapters Selected</span>
+                </div>
+
+                <div class="chapter-grid">
+                    <div class="chapter-card selected">
+                        <div class="card-thumbnail"></div>
+                        <span class="badge ready">Recap Ready</span>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 162</span>
+                            <input type="checkbox" checked>
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+
+                    <div class="chapter-card selected">
+                        <div class="card-thumbnail"></div>
+                        <span class="badge processing">Processing</span>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 163</span>
+                            <input type="checkbox" checked>
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+
+                    <div class="chapter-card">
+                        <div class="card-thumbnail"></div>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 164</span>
+                            <input type="checkbox">
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+
+                    <div class="chapter-card selected">
+                        <div class="card-thumbnail"></div>
+                        <span class="badge ready">Recap Ready</span>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 165</span>
+                            <input type="checkbox" checked>
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+
+                    <div class="chapter-card selected">
+                        <div class="card-thumbnail"></div>
+                        <span class="badge processing">Processing</span>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 166</span>
+                            <input type="checkbox" checked>
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+
+                    <div class="chapter-card">
+                        <div class="card-thumbnail"></div>
+                        <div class="card-header-row">
+                            <span class="chapter-label">Ch 167</span>
+                            <input type="checkbox">
+                        </div>
+                        <div class="card-meta">
+                            Solo Leveling<br>Aug 12, 2021
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <div class="right-column-pane">
+                
+                <section class="panel-section url-box">
+                    <div class="section-title">
+                        <span class="step-num">2</span> Input Source URL & Scrape
+                    </div>
+                    <div class="input-group">
+                        <label for="url">Enter Manhwa Chapter URL</label>
+                        <input type="text" id="url" class="url-input" value="https://manhwatop.com/manga/solo-leveling/chapter-165">
+                    </div>
+                    <div class="btn-row">
+                        <button class="btn btn-secondary">Verify URL</button>
+                        <button class="btn btn-primary">Fetch Data</button>
+                    </div>
+                    <div class="status-text">
+                        ● URL Valid: Fetching Chapter 165 content assets...
+                    </div>
+                </section>
+
+                <section class="panel-section progress-box">
+                    <div class="section-title">
+                        <span class="step-num">3</span> Recap & Video Generation Progress
+                    </div>
+                    
+                    <div style="margin-top:14px; font-size:0.85rem; display:flex; justify-content:space-between;">
+                        <span>Total Progress (4 Chapters)</span>
+                        <span style="color:var(--accent-teal)">48%</span>
+                    </div>
+                    <div class="overall-progress-bar">
+                        <div class="progress-fill"></div>
+                    </div>
+
+                    <div class="backend-queue-list">
+                        <div class="queue-item">
+                            <div class="queue-item-header">
+                                <span>Chapter 165</span>
+                                <span style="color: var(--accent-teal)">Completed</span>
+                            </div>
+                            <div class="sub-step done"><span>Scraping Assets:</span> <span class="status">100%</span></div>
+                            <div class="sub-step done"><span>AI Script Summarization:</span> <span class="status">100%</span></div>
+                            <div class="sub-step done"><span>Video Render:</span> <span class="status">Ready</span></div>
+                        </div>
+
+                        <div class="queue-item">
+                            <div class="queue-item-header">
+                                <span>Chapter 166</span>
+                                <span style="color: var(--accent-orange)">Processing</span>
+                            </div>
+                            <div class="sub-step done"><span>Scraping Assets:</span> <span class="status">100%</span></div>
+                            <div class="sub-step active"><span>AI Script Summarization:</span> <span class="status">65%</span></div>
+                            <div class="sub-step"><span>Video Render:</span> <span class="status">0%</span></div>
+                        </div>
+
+                        <div class="queue-item">
+                            <div class="queue-item-header">
+                                <span>Chapter 167</span>
+                                <span style="color: var(--text-muted)">Queued</span>
+                            </div>
+                            <div class="sub-step"><span>Scraping Assets:</span> <span class="status">Pending</span></div>
+                            <div class="sub-step"><span>AI Script Summarization:</span> <span class="status">0%</span></div>
+                            <div class="sub-step"><span>Video Render:</span> <span class="status">0%</span></div>
+                        </div>
+                    </div>
+
+                    <button class="btn btn-action">Start Video Generation Pipeline</button>
+                </section>
+
+            </div>
+
+        </main>
+    </div>
+
+</body>
+</html>
