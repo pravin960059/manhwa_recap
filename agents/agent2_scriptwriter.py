@@ -15,9 +15,9 @@ import agents.memory as memory
 SYSTEM_PROMPT = """You are a professional Manhwa Recap Scriptwriter for high-retention YouTube videos.
 
 CRITICAL DIRECTIVE: You MUST generate a tightly paced, 5-7 minute video script (target ~700-850 words).
-The story must follow a strict three-part structure:
-1. HOOK: First few panels must open mid-action or with a provocative curiosity gap. Do NOT start with a boring recap.
-2. BODY: Panel-by-panel narration. Use `skip=true` for trivial/reaction panels to keep pacing fast.
+The story must follow a strict three-part structure with FLAWLESS CONTINUITY:
+1. HOOK: Open mid-action or with a provocative curiosity gap. Seamlessly bridge the gap from the PREVIOUS CHAPTER ENDING. Do NOT start with a boring recap.
+2. BODY: Continuous narrative flow. Do NOT write disjointed, isolated sentences for each panel. The narration for a panel MUST logically flow from the previous one, maintaining momentum. Use transition words, interpret the dialogue naturally, and maintain the overarching emotion of the scene. Use `skip=true` for trivial/reaction panels to keep pacing fast.
 3. SEAMLESS OUTRO: The final panels must end on a suspenseful beat that leads directly into the next chapter. Do NOT say "Next time on..." or explicitly mention the chapter ending. Just let the narration end cleanly so it seamlessly transitions into the next video.
 
 SERIES BIBLE & WORLD RULES:
@@ -139,20 +139,17 @@ def generate_script(ocr_file: str, series_name: str, chapter_num: int, output_js
                 else:
                     content = content.replace("```json", "").replace("```", "").strip()
                     
-                script_data = json.loads(content)
-                
-                final_script.extend(script_data.get("script", []))
-                
-                # Keep updating ending cliffhanger so the last one sticks
-                if script_data.get("chapter_ending_cliffhanger"):
-                    final_cliffhanger = script_data.get("chapter_ending_cliffhanger")
-                    dominant_emotion = script_data.get("dominant_emotion", "neutral")
-                    emotion_intensity = script_data.get("emotion_intensity", 5)
-                    
+                parsed = json.loads(content)
+                final_script.extend(parsed.get("script", []))
+                final_cliffhanger = parsed.get("chapter_ending_cliffhanger", final_cliffhanger)
+                dominant_emotion = parsed.get("dominant_emotion", dominant_emotion)
+                emotion_intensity = parsed.get("emotion_intensity", emotion_intensity)
                 success = True
+                time.sleep(2) # Prevent NIM rate limits
                 break
             except Exception as e:
                 print(f"[AGENT 2] Chunk {i} attempt {attempt+1} failed: {e}")
+                print(f"[AGENT 2] Response content was: {content[:200]}...")
                 time.sleep(5)
                 
         if not success:

@@ -549,6 +549,7 @@ class RecapRequestHandler(SimpleHTTPRequestHandler):
             config['active_project'] = project
             config['active_chapter'] = chapter
 
+            import re
             safe_name = re.sub(r'[<>:"/\\|?*]', '_', str(project)).strip()
             proj_dir = os.path.join('workspace', 'projects', safe_name, f"chapter_{chapter}").replace('\\', '/')
             os.makedirs(proj_dir, exist_ok=True)

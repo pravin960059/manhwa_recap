@@ -84,7 +84,7 @@ def _is_likely_image_url(url: str) -> bool:
     if not re.search(r"\.(jpg|jpeg|png|gif|webp)($|\?)", path):
         return False
     hostname = parsed.hostname or ""
-    cdn_hosts = ["cdn", "imgur", "rcom", "read", "storage", "img", "cloudinary", "s3", "static"]
+    cdn_hosts = ["cdn", "imgur", "rcom", "read", "storage", "img", "cloudinary", "s3", "static", "abyssrift"]
     if any(host in hostname for host in cdn_hosts):
         return True
     basename = os.path.basename(parsed.path).lower()

@@ -230,17 +230,26 @@ def process_single_panel(pidx, panel_info, config, reader, rate_limiter):
     except Exception as e:
         print(f"\n[AGENT 1] OCR error on panel {pidx + 1}: {e}")
 
-    # Clean text
-    promo_keywords = ["asurascans", "patreon", "discord", "scanlation"]
+    # Clean text and calculate promo score
+    promo_keywords = ["asurascans", "patreon", "discord", "scanlation", "translator", "proofreader", "editor", "scans"]
     cleaned_lines = []
+    promo_score = 0
     for line in page_text.split():
-        if len(line) < 60 and any(kw in line.lower() for kw in promo_keywords):
+        lower_line = line.lower()
+        if len(line) < 60 and any(kw in lower_line for kw in promo_keywords):
+            promo_score += 1
             continue
         cleaned_lines.append(line)
     cleaned_text = " ".join(cleaned_lines).strip()
 
     # VLM Analysis
     vlm_data = describe_image_with_vlm(panel_path, config, rate_limiter)
+    
+    # Detect if it's a meta/promo page
+    vlm_desc_lower = vlm_data.get("visual_description", "").lower()
+    is_meta = False
+    if promo_score >= 2 or any(kw in vlm_desc_lower for kw in ["promo", "credits", "watermark", "scanlation"]):
+        is_meta = True
     
     return {
         "panel_id": pidx + 1,
@@ -253,7 +262,8 @@ def process_single_panel(pidx, panel_info, config, reader, rate_limiter):
         "emotion_intensity": vlm_data.get("emotion_intensity", 5),
         "emotion_type": vlm_data.get("emotion_type", "neutral"),
         "characters_visible": vlm_data.get("characters_visible", []),
-        "is_key_moment": vlm_data.get("is_key_moment", False)
+        "is_key_moment": vlm_data.get("is_key_moment", False),
+        "is_meta": is_meta
     }
 
 def run(scraped_dir: str = None, output_dir: str = None, ocr_output: str = None, project: str = "default"):
