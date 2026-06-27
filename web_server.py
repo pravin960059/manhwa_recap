@@ -475,7 +475,17 @@ class RecapRequestHandler(SimpleHTTPRequestHandler):
                 return
 
         elif path == '/' or path == '/index.html':
-            self.path = '/web/index.html'
+            # Try React build first, fallback to old web/
+            react_dist = os.path.join(os.path.dirname(__file__), 'react_web', 'dist', 'index.html')
+            if os.path.exists(react_dist):
+                self.path = '/react_web/dist/index.html'
+            else:
+                web_index = os.path.join(os.path.dirname(__file__), 'web', 'index.html')
+                if os.path.exists(web_index):
+                    self.path = '/web/index.html'
+                else:
+                    self.send_error(404, 'No frontend found')
+                    return
             super().do_GET()
             return
 
@@ -511,6 +521,30 @@ class RecapRequestHandler(SimpleHTTPRequestHandler):
         elif path.startswith('/music/'):
             filename = self.path.split('/')[-1]
             self.path = f'/input/music/{filename}'
+            super().do_GET()
+            return
+
+        elif path.startswith('/assets/'):
+            # Serve React build assets
+            filename = path.split('/')[-1]
+            react_assets = os.path.join(os.path.dirname(__file__), 'react_web', 'dist', 'assets')
+            asset_path = os.path.join(react_assets, filename)
+            if os.path.exists(asset_path):
+                self.path = '/react_web/dist/assets/' + filename
+            else:
+                self.send_error(404, 'Asset not found')
+                return
+            super().do_GET()
+            return
+
+        elif path.startswith('/favicon.svg') or path.startswith('/icons.svg'):
+            # Serve React build static files
+            static_file = os.path.join(os.path.dirname(__file__), 'react_web', 'dist', path.lstrip('/'))
+            if os.path.exists(static_file):
+                self.path = '/react_web/dist/' + path.lstrip('/')
+            else:
+                self.send_error(404, 'File not found')
+                return
             super().do_GET()
             return
 

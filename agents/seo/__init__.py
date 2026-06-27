@@ -1,0 +1,1 @@
+# SEO metadata generator for YouTube manhwa recaps

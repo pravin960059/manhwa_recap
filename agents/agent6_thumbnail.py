@@ -16,14 +16,24 @@ def generate_thumbnail(script_json: str, ocr_json: str, panels_dir: str, output_
     with open(ocr_json, "r", encoding="utf-8") as f:
         ocr_data = json.load(f)
         
-    # Find the best thumbnail candidate
+    # Find the best thumbnail candidate - YouTube best practices:
+    # - Character face with strong expression (shock, anger, determination)
+    # - High contrast, saturated colors
+    # - Red/black/gold palette for maximum CTR
+    # - Minimal text overlay (chapter badge only)
     best_panel = None
     highest_score = -1
     
     for panel in ocr_data:
         score = panel.get("emotion_intensity", 0)
         if panel.get("is_key_moment"):
-            score += 5  # Bonus for key moments
+            score += 5
+        # Bonus for face-centric panels (detected via emotion)
+        if panel.get("emotion_type") in ["SHOCK", "RAGE", "DETERMINATION", "FEAR"]:
+            score += 3
+        # Bonus for high intensity
+        if panel.get("emotion_intensity", 0) >= 8:
+            score += 2
             
         if score > highest_score:
             highest_score = score
@@ -120,28 +130,32 @@ def generate_thumbnail(script_json: str, ocr_json: str, panels_dir: str, output_
         enhancer = ImageEnhance.Sharpness(img)
         img = enhancer.enhance(1.5)
     
-    # 6. Add text overlay (PIL — fast enough, GPU not needed for text)
+    # 6. Add text overlay - YouTube best practices:
+    # - Chapter badge only (not full title)
+    # - Bold, high-contrast colors (yellow/red on dark)
+    # - Bottom-right or top-left placement (avoids timestamp/title overlay)
+    # - Stroke/shadow for readability
     draw = ImageDraw.Draw(img)
-    text = best_panel.get("emotion_type", "EPIC").upper() + "!"
+    text = f"Ch. {panel_id}"
     
     # Try to load a bold font, fallback to default
     try:
-        font = ImageFont.truetype("arialbd.ttf", 150)
+        font = ImageFont.truetype("arialbd.ttf", 80)
     except Exception:
         try:
-            font = ImageFont.truetype("arial.ttf", 150)
+            font = ImageFont.truetype("arial.ttf", 80)
         except Exception:
             font = ImageFont.load_default()
         
-    # Text shadow/stroke
-    x, y = 100, 800
+    # Position: bottom-right corner (avoids YouTube timestamp overlap)
+    x, y = 1500, 900
     shadow_color = (0, 0, 0)
-    stroke_width = 5
+    stroke_width = 6
     for dx in range(-stroke_width, stroke_width+1):
         for dy in range(-stroke_width, stroke_width+1):
             draw.text((x+dx, y+dy), text, font=font, fill=shadow_color)
             
-    # Main text (yellow)
+    # Main text (bright yellow for maximum CTR)
     draw.text((x, y), text, font=font, fill=(255, 255, 0))
     
     os.makedirs(os.path.dirname(output_path), exist_ok=True)

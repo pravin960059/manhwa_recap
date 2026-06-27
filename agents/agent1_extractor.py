@@ -12,6 +12,7 @@ import base64
 import glob
 import threading
 import time
+import re
 import cv2
 import numpy as np
 from pathlib import Path
@@ -132,19 +133,23 @@ def get_panels(image_path: str, output_dir: str, start_index: int) -> list:
     final_panels = []
     for p in panels:
         x1, y1, x2, y2 = p["bbox"]
-        if (y2 - y1) > 2000:
+        panel_height = y2 - y1
+        # Only slice if panel is taller than 2000px AND it's not already a sliced splash
+        if panel_height > 2000 and p.get("type") != "sliced_splash":
             img = cv2.imread(p["path"])
             if img is not None:
                 h, w = img.shape[:2]
                 chunk_h = 2000
                 for i in range(0, h, chunk_h):
                     chunk = img[i:i+chunk_h, 0:w]
-                    filename = os.path.join(output_dir, f"panel_{start_index + len(final_panels):04d}_slice.png")
+                    filename = os.path.join(output_dir, f"panel_{start_index + len(final_panels):04d}.png")
                     cv2.imwrite(filename, chunk)
                     final_panels.append({"path": filename, "bbox": [x1, y1 + i, x2, min(y1 + i + chunk_h, y2)], "type": "sliced_panel"})
+                # Remove original tall panel after slicing
                 try: os.remove(p["path"])
                 except: pass
         else:
+            # Keep panel as-is (normal size or already sliced)
             final_panels.append(p)
             
     return final_panels
@@ -217,10 +222,84 @@ def describe_image_with_vlm(image_path: str, config: dict, rate_limiter) -> dict
     }
 
 
+COVER_POSTER_KEYWORDS = [
+    "cover", "poster", "title page", "volume cover", "chapter cover",
+    "table of contents", "title page", "colored cover"
+]
+
+PROMO_FILTER_KEYWORDS = [
+    "asurascans", "asura scans", "patreon", "discord", "discord.gg",
+    "scanlation", "translator", "proofreader", "editor", "typesetter",
+    "cleaner", "raw provider", "scans", "luminousscans", "luminous scans",
+    "reaperscans", "reaper scans", "flamecans", "flame scans",
+    "alpha scans", "alphascans", "cosmic scans", "cosmicscans",
+    "voidscans", "void scans", "read more", "subscribe", "follow us",
+    "support us", "buy me a coffee", "ko-fi", "paypal", "website",
+    "chapter release", "join our", "recruiting", "we need", "apply now"
+]
+
+PAGE_NUMBER_PATTERN = re.compile(r'^\d{1,3}$')
+
+WATERMARK_PATTERNS = [
+    "watermark", "wm", "logo", "credit", "source"
+]
+
+
+def is_cover_or_poster(image_path: str, vlm_data: dict, ocr_text: str) -> bool:
+    vl_desc = vlm_data.get("visual_description", "").lower()
+    ocr_lower = ocr_text.lower()
+    for kw in COVER_POSTER_KEYWORDS:
+        if kw in vl_desc or kw in ocr_lower:
+            return True
+    if vlm_data.get("panel_type") == "establishing" and not ocr_text.strip():
+        img_bgr = cv2.imread(image_path)
+        if img_bgr is not None:
+            h, w = img_bgr.shape[:2]
+            if h > 1500 and w > 800:
+                gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+                colorfulness = np.std(gray)
+                if colorfulness > 55:
+                    return True
+    rgb_mean = cv2.imread(image_path)
+    if rgb_mean is not None:
+        mean_color = rgb_mean.mean(axis=(0,1))
+        if mean_color.max() > 200 and mean_color.min() > 180:
+            return True
+    return False
+
+
+def filter_promo_text(text: str) -> tuple:
+    if not text.strip():
+        return "", 0
+    words = text.split()
+    filtered = []
+    promo_count = 0
+    for word in words:
+        lower_word = word.lower().strip(".,;:!?()")
+        is_promo = False
+        for kw in PROMO_FILTER_KEYWORDS:
+            if kw in lower_word or lower_word in kw:
+                is_promo = True
+                break
+        if PAGE_NUMBER_PATTERN.match(word.strip()):
+            is_promo = True
+        for wm in WATERMARK_PATTERNS:
+            if wm in lower_word:
+                is_promo = True
+                break
+        if is_promo:
+            promo_count += 1
+        else:
+            filtered.append(word)
+    cleaned = " ".join(filtered).strip()
+    if promo_count >= 2 or (len(words) > 0 and promo_count / len(words) > 0.5):
+        return "", promo_count
+    return cleaned, promo_count
+
+
 def process_single_panel(pidx, panel_info, config, reader, rate_limiter):
     panel_path = panel_info["path"]
     
-    # OCR Text Extraction
     page_text = ""
     try:
         results, _ = reader(panel_path)
@@ -230,30 +309,27 @@ def process_single_panel(pidx, panel_info, config, reader, rate_limiter):
     except Exception as e:
         print(f"\n[AGENT 1] OCR error on panel {pidx + 1}: {e}")
 
-    # Clean text and calculate promo score
-    promo_keywords = ["asurascans", "patreon", "discord", "scanlation", "translator", "proofreader", "editor", "scans"]
-    cleaned_lines = []
-    promo_score = 0
-    for line in page_text.split():
-        lower_line = line.lower()
-        if len(line) < 60 and any(kw in lower_line for kw in promo_keywords):
-            promo_score += 1
-            continue
-        cleaned_lines.append(line)
-    cleaned_text = " ".join(cleaned_lines).strip()
+    cleaned_text, promo_score = filter_promo_text(page_text)
 
-    # VLM Analysis
     vlm_data = describe_image_with_vlm(panel_path, config, rate_limiter)
     
-    # Detect if it's a meta/promo page
+    is_cover = is_cover_or_poster(panel_path, vlm_data, page_text)
+
     vlm_desc_lower = vlm_data.get("visual_description", "").lower()
     is_meta = False
-    if promo_score >= 2 or any(kw in vlm_desc_lower for kw in ["promo", "credits", "watermark", "scanlation"]):
+    if promo_score >= 2 or any(kw in vlm_desc_lower for kw in ["promo", "credits", "watermark", "scanlation", "credit page"]):
         is_meta = True
+    
+    if is_cover:
+        is_meta = True
+
+    panel_type = vlm_data.get("panel_type", panel_info.get("type", "standard"))
+    if is_cover:
+        panel_type = "cover_poster"
     
     return {
         "panel_id": pidx + 1,
-        "panel_type": vlm_data.get("panel_type", panel_info.get("type", "standard")),
+        "panel_type": panel_type,
         "bounding_box": panel_info["bbox"],
         "dialogue": cleaned_text,
         "narration": "",
@@ -263,7 +339,9 @@ def process_single_panel(pidx, panel_info, config, reader, rate_limiter):
         "emotion_type": vlm_data.get("emotion_type", "neutral"),
         "characters_visible": vlm_data.get("characters_visible", []),
         "is_key_moment": vlm_data.get("is_key_moment", False),
-        "is_meta": is_meta
+        "is_meta": is_meta,
+        "is_cover_poster": is_cover,
+        "promo_score": promo_score
     }
 
 def run(scraped_dir: str = None, output_dir: str = None, ocr_output: str = None, project: str = "default"):

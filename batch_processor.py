@@ -3,6 +3,7 @@ import os
 import json
 import argparse
 import re
+import sys
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--project", type=str, default="eternally-regressing-knight")
@@ -60,7 +61,7 @@ for task in chapter_tasks:
     
     # Run the orchestrator
     cmd = [
-        "python", 
+        sys.executable, 
         "agents/orchestrator.py", 
         "--url", url, 
         "--project", project_name,

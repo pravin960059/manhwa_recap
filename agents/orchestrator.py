@@ -110,6 +110,8 @@ class PipelineState(TypedDict):
     sub_file: str
     final_video: str
     thumb_file: str
+    seo_file: str
+    upload_url: str
     error: str
 
 def init_project(state: PipelineState) -> PipelineState:
@@ -159,7 +161,9 @@ def setup_chapter_dirs(state: PipelineState) -> PipelineState:
         "audio_dir": dirs["audio_dir"],
         "sub_file": os.path.join(proj_dir, "subtitles.ass"),
         "final_video": os.path.join(proj_dir, "final_video.mp4"),
-        "thumb_file": os.path.join(proj_dir, "thumbnail.png")
+        "thumb_file": os.path.join(proj_dir, "thumbnail.png"),
+        "seo_file": os.path.join(proj_dir, "seo_metadata.json"),
+        "upload_url": ""
     }
 
 def run_scraper(state: PipelineState) -> PipelineState:
@@ -193,8 +197,12 @@ def run_scriptwriter(state: PipelineState) -> PipelineState:
 
 def run_voice(state: PipelineState) -> PipelineState:
     ch_num = state["active_chapter_num"]
+    config = load_settings()
+    tts_engine = config.get("tts_engine", "edge-tts")
+    edge_tts_voice = config.get("edge_tts_voice", "en-US-GuyNeural")
+    
     success = run_agent_subprocess(
-        ["agents/agent3_voice.py", "--script", state["script_json"], "--out-dir", state["audio_dir"]],
+        ["agents/agent3_voice.py", "--script", state["script_json"], "--out-dir", state["audio_dir"], "--tts-engine", tts_engine, "--edge-tts-voice", edge_tts_voice],
         "voicing", "Narration voice generated", ch_num
     )
     if not success: return {"error": f"Failed voicing for Chapter {ch_num}"}
@@ -228,6 +236,61 @@ def run_thumbnail(state: PipelineState) -> PipelineState:
     if not success: return {"error": f"Failed thumbnail generation for Chapter {ch_num}"}
     return state
 
+def run_seo(state: PipelineState) -> PipelineState:
+    ch_num = state["active_chapter_num"]
+    config = load_settings()
+    manhwa_name = config.get("active_project", state.get("project_name", "Manhwa"))
+    start_ch = ch_num
+    end_ch = min(ch_num + config.get("max_chapters", 3) - 1, ch_num + 2)
+    
+    success = run_agent_subprocess(
+        ["agents/seo/generator.py", "--script", state["script_json"], "--audio-dir", state["audio_dir"], "--manhwa", manhwa_name, "--start-ch", str(start_ch), "--end-ch", str(end_ch), "--out-json", state["seo_file"], "--config", "config/settings.json"],
+        "seo", "SEO metadata generated!", ch_num
+    )
+    if not success: return {"error": f"Failed SEO generation for Chapter {ch_num}"}
+    return state
+
+def run_upload(state: PipelineState) -> PipelineState:
+    ch_num = state["active_chapter_num"]
+    config = load_settings()
+    
+    # Check if SEO metadata exists
+    if not os.path.exists(state["seo_file"]):
+        return {"error": f"SEO metadata not found for Chapter {ch_num}"}
+    
+    # Check if video exists
+    if not os.path.exists(state["final_video"]):
+        return {"error": f"Final video not found for Chapter {ch_num}"}
+    
+    # Check if thumbnail exists
+    if not os.path.exists(state["thumb_file"]):
+        return {"error": f"Thumbnail not found for Chapter {ch_num}"}
+    
+    # Default to public upload
+    privacy = "public"
+    
+    success = run_agent_subprocess(
+        ["agents/agent7_uploader.py", "--video", state["final_video"], "--seo-json", state["seo_file"], "--thumbnail", state["thumb_file"], "--privacy", privacy],
+        "uploading", f"Video uploaded to YouTube (Chapter {ch_num})", ch_num
+    )
+    if not success: return {"error": f"Failed upload for Chapter {ch_num}"}
+    
+    # Read upload URL from record
+    upload_url = ""
+    try:
+        upload_dir = os.path.join("workspace", "uploads")
+        if os.path.exists(upload_dir):
+            for f in os.listdir(upload_dir):
+                if f.startswith("upload_") and f.endswith(".json"):
+                    with open(os.path.join(upload_dir, f), "r") as fp:
+                        record = json.load(fp)
+                        upload_url = record.get("video_url", "")
+                        break
+    except Exception:
+        pass
+    
+    return {"upload_url": upload_url}
+
 def increment_chapter(state: PipelineState) -> PipelineState:
     ch_num = state["active_chapter_num"]
     update_server_status("idle", 100, f"Chapter {ch_num} complete!", f"=========================================\n  FINISHED CHAPTER {ch_num} SUCCESSFULLY\n=========================================")
@@ -259,6 +322,8 @@ workflow.add_node("run_voice", run_voice)
 workflow.add_node("run_subtitles", run_subtitles)
 workflow.add_node("run_compiler", run_compiler)
 workflow.add_node("run_thumbnail", run_thumbnail)
+workflow.add_node("run_seo", run_seo)
+workflow.add_node("run_upload", run_upload)
 workflow.add_node("increment_chapter", increment_chapter)
 
 workflow.set_entry_point("init_project")
@@ -272,7 +337,9 @@ workflow.add_conditional_edges("run_scriptwriter", route_error, {"end": END, "co
 workflow.add_conditional_edges("run_voice", route_error, {"end": END, "continue": "run_subtitles"})
 workflow.add_conditional_edges("run_subtitles", route_error, {"end": END, "continue": "run_compiler"})
 workflow.add_conditional_edges("run_compiler", route_error, {"end": END, "continue": "run_thumbnail"})
-workflow.add_conditional_edges("run_thumbnail", route_error, {"end": END, "continue": "increment_chapter"})
+workflow.add_conditional_edges("run_thumbnail", route_error, {"end": END, "continue": "run_seo"})
+workflow.add_conditional_edges("run_seo", route_error, {"end": END, "continue": "run_upload"})
+workflow.add_conditional_edges("run_upload", route_error, {"end": END, "continue": "increment_chapter"})
 
 workflow.add_conditional_edges("increment_chapter", route_loop, {"end": END, "setup_chapter_dirs": "setup_chapter_dirs"})
 

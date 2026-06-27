@@ -1,5 +1,5 @@
 @echo off
-title RecapManga AI Dashboard
+title Manhwa Recap AI Dashboard
 cd /d "%~dp0"
 set "PYTHONPATH=%CD%;%PYTHONPATH%"
 
@@ -13,7 +13,7 @@ cd ..
 
 echo.
 echo ==============================================
-echo   Starting RecapManga AI Local Web App...
+echo   Starting Manhwa Recap AI Local Web App...
 echo   Server running at: http://localhost:8000
 echo ==============================================
 start "" cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:8000"
