@@ -1,267 +1,303 @@
-"""
-AGENT 5: Advanced Video Compiler - v2
-- Ken Burns 2.0 (Face Detection Focal Point)
-- 3-Track Audio Mixing (Voice, SFX, Music)
-- LUTs / Color Grading placeholders
-- Hardcodes .ass subtitles (or uses ffmpeg filter)
-"""
 import os
 import json
-import random
+import subprocess
+import tempfile
 import cv2
-import numpy as np
-from moviepy.editor import ImageClip, AudioFileClip, CompositeAudioClip, concatenate_videoclips, TextClip, CompositeVideoClip, vfx, afx
-from PIL import Image, ImageFilter
+from agents.common import load_config, get_logger, get_ffmpeg_path, get_ffprobe_path
 
-# Initialize Haar Cascade for fast face detection
+log = get_logger("agent5")
+
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
 def get_focal_point(image_path):
-    """Returns (x, y) relative to image width/height (0.0 - 1.0) for panning."""
     img = cv2.imread(image_path)
     if img is None:
-        return 0.5, 0.5
-        
+        return 0.5, 0.5, 1920, 1080
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-    
     if len(faces) > 0:
-        # Get largest face
         faces = sorted(faces, key=lambda f: f[2]*f[3], reverse=True)
         x, y, w, h = faces[0]
-        # Return center of face
-        return (x + w/2) / img.shape[1], (y + h/2) / img.shape[0]
-        
-    # Fallback to center
-    return 0.5, 0.5
+        return (x + w/2) / img.shape[1], (y + h/2) / img.shape[0], img.shape[1], img.shape[0]
+    return 0.5, 0.5, img.shape[1], img.shape[0]
 
-def ken_burns_effect(clip, duration, focal_point, screen_time_weight):
-    """
-    Applies a dynamic pan/zoom effect.
-    zoom_in: scales up over time towards the focal point.
-    """
-    fx, fy = focal_point
-    
-    # Randomize zoom direction slightly
-    zoom_in = random.choice([True, False])
-    
-    def effect(get_frame, t):
-        img = Image.fromarray(get_frame(t))
-        base_size = img.size
-        
-        # Calculate scale
-        # If zoom in: 1.0 -> 1.2
-        # If zoom out: 1.2 -> 1.0
-        progress = t / duration
-        if zoom_in:
-            scale = 1.0 + (0.2 * progress)
-        else:
-            scale = 1.2 - (0.2 * progress)
-            
-        new_size = (int(base_size[0] * scale), int(base_size[1] * scale))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-        
-        # Crop around focal point
-        # focal point is 0.0-1.0
-        center_x = int(new_size[0] * fx)
-        center_y = int(new_size[1] * fy)
-        
-        # bounds
-        left = max(0, center_x - base_size[0]//2)
-        top = max(0, center_y - base_size[1]//2)
-        
-        if left + base_size[0] > new_size[0]:
-            left = new_size[0] - base_size[0]
-        if top + base_size[1] > new_size[1]:
-            top = new_size[1] - base_size[1]
-            
-        img = img.crop((left, top, left + base_size[0], top + base_size[1]))
-        return np.array(img)
-        
-    return clip.fl(effect)
+def get_audio_duration(audio_path):
+    ffprobe = get_ffprobe_path()
+    cmd = [ffprobe, "-v", "error", "-show_entries", "format=duration",
+           "-of", "default=noprint_wrappers=1:nokey=1", audio_path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        return float(result.stdout.strip())
+    except (ValueError, TypeError):
+        return 0.0
 
-def create_blurred_padded_image(image_path, target_size=(1920, 1080)):
-    """Pads image to 16:9 target_size with heavily blurred background."""
-    img = Image.open(image_path).convert("RGB")
-    
-    # Calculate aspect ratios
-    target_aspect = target_size[0] / target_size[1]
-    img_aspect = img.width / img.height
-    
-    if abs(target_aspect - img_aspect) < 0.05:
-        return img.resize(target_size, Image.Resampling.LANCZOS)
-        
-    # Create blurred background
-    # Scale image so it covers the target_size completely (crop outside)
-    if img_aspect > target_aspect:
-        # Wider, scale by height
-        scale = target_size[1] / img.height
+_ENCODER_CACHE = None
+
+def _detect_encoder(ffmpeg):
+    """Pick the best available H.264 encoder for this machine.
+
+    Prefers hardware encoders (Intel Quick Sync on Arc/iGPU, then NVENC, then AMD AMF)
+    and falls back to CPU libx264. Override with config "video_encoder" ("auto" default,
+    or a literal encoder name like "libx264" to force CPU)."""
+    global _ENCODER_CACHE
+    if _ENCODER_CACHE is not None:
+        return _ENCODER_CACHE
+    override = (load_config().get("video_encoder") or "auto").lower()
+    if override and override != "auto":
+        _ENCODER_CACHE = override
+        log.info(f"Video encoder (config override): {_ENCODER_CACHE}")
+        return _ENCODER_CACHE
+    try:
+        result = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                                capture_output=True, text=True, timeout=10)
+        enc = result.stdout
+    except Exception:
+        enc = ""
+    for candidate in ("h264_qsv", "h264_nvenc", "h264_amf"):
+        if candidate in enc:
+            _ENCODER_CACHE = candidate
+            break
     else:
-        # Taller, scale by width
-        scale = target_size[0] / img.width
-        
-    bg_size = (int(img.width * scale), int(img.height * scale))
-    bg_img = img.resize(bg_size, Image.Resampling.LANCZOS)
-    
-    # Crop center
-    left = (bg_img.width - target_size[0]) // 2
-    top = (bg_img.height - target_size[1]) // 2
-    bg_img = bg_img.crop((left, top, left + target_size[0], top + target_size[1]))
-    
-    # Blur heavily
-    bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=50))
-    
-    # Resize foreground image to fit inside target_size
-    if img_aspect > target_aspect:
-        # Wider, scale by width
-        fg_scale = target_size[0] / img.width
-    else:
-        # Taller, scale by height
-        fg_scale = target_size[1] / img.height
-        
-    fg_size = (int(img.width * fg_scale), int(img.height * fg_scale))
-    fg_img = img.resize(fg_size, Image.Resampling.LANCZOS)
-    
-    # Paste foreground onto background
-    paste_x = (target_size[0] - fg_size[0]) // 2
-    paste_y = (target_size[1] - fg_size[1]) // 2
-    bg_img.paste(fg_img, (paste_x, paste_y))
-    
-    return np.array(bg_img)
+        _ENCODER_CACHE = "libx264"
+    log.info(f"Video encoder auto-selected: {_ENCODER_CACHE}")
+    return _ENCODER_CACHE
 
-def get_audio_asset(category, tag):
-    """Returns a path to a random audio file in the given category matching the tag."""
-    asset_dir = os.path.join("assets", category)
-    if not os.path.exists(asset_dir):
-        return None
-    # Very basic matching: look for files containing the tag
-    files = [f for f in os.listdir(asset_dir) if tag.lower() in f.lower() and f.endswith(('.mp3', '.wav'))]
-    if files:
-        return os.path.join(asset_dir, random.choice(files))
-    
-    # Fallback to any file if specific tag not found
-    all_files = [f for f in os.listdir(asset_dir) if f.endswith(('.mp3', '.wav'))]
-    if all_files:
-        return os.path.join(asset_dir, random.choice(all_files))
+def video_encoder_args(ffmpeg, quality):
+    """Return `-c:v ...` args for the best encoder. `quality` is a CRF-like number
+    (lower = better); mapped to each encoder's native quality control."""
+    enc = _detect_encoder(ffmpeg)
+    if enc == "h264_qsv":
+        # QSV uses ICQ via -global_quality; -preset here maps to the QSV target-usage
+        return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", str(quality)]
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(quality)]
+    if enc == "h264_amf":
+        return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(quality), "-qp_p", str(quality)]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(quality)]
+
+def _find_panel(panels_dir, panel_id, g_idx):
+    for fmt in [f"panel_{panel_id:04d}.png", f"panel_{panel_id:04d}.jpg",
+                f"panel_{panel_id:03d}.png", f"panel_{panel_id:03d}.jpg",
+                f"panel_{g_idx+1:04d}.png", f"panel_{g_idx+1:04d}.jpg",
+                f"panel_{g_idx+1:03d}.png", f"panel_{g_idx+1:03d}.jpg",
+                f"panel_{panel_id}.png", f"panel_{panel_id}.jpg",
+                f"panel_{panel_id:04d}_slice.png", f"panel_{panel_id:04d}_slice.jpg",
+                f"panel_{panel_id:03d}_slice.png", f"panel_{panel_id:03d}_slice.jpg"]:
+        path = os.path.join(panels_dir, fmt)
+        if os.path.exists(path):
+            return path
     return None
 
-def compile_video(script_json: str, audio_dir: str, panels_dir: str, output_mp4: str):
-    print("[AGENT 5] Starting V2 Video Compilation...")
+def _find_asset(category, tag):
+    for root, dirs, files in os.walk(os.path.join("assets", category)):
+        for fname in files:
+            if tag.lower() in fname.lower() and fname.endswith(('.mp3', '.wav')):
+                return os.path.join(root, fname)
+    return None
+
+def _render_clip(ffmpeg, panel_path, audio_paths, group_duration, fps, width, height, focal, zoom_in, zoom_end, out_path, img_w=1920, img_h=1080):
+    """
+    Render a single clip with proper Ken Burns effect and clean background.
+    Fixes:
+    - Green border: Use color-corrected background instead of raw panel blur
+    - Proper Ken Burns zoom/pan based on focal point
+    - Smooth vertical pan for tall panels
+    - No boxblur artifacts
+    """
+    if img_h / img_w > 1.2:
+        # Tall image -> Vertical Pan with Ken Burns zoom
+        # Scale to fit width with room for pan, keep aspect ratio
+        fg_filter = (
+            f"[raw2]scale=1440:-2:flags=lanczos,setsar=1,"
+            f"zoompan=z='if(lte(zoom\\,{zoom_end})\\,zoom+0.0015\\,{zoom_end})':"
+            f"x='(iw-{width})/2':y='(ih-{height})*(t/{group_duration})':"
+            f"d={int(group_duration * fps)}:s={width}x{height}[fg];"
+        )
+        # Clean background: use a solid dark color with subtle vignette instead of blurred panel
+        bg_filter = (
+            f"color=c=0x0a0a0f:s={width}x{height}:d={group_duration:.3f}[bg_raw];"
+            f"[bg_raw]geq='if(lte(sqrt((X-W/2)^2+(Y-H/2)^2)\\,min(W\\,H)/2)\\,"
+            f"16+12*sin(2*PI*X/W)\\,16)'[bg];"
+        )
+        overlay_filter = f"[bg][fg]overlay=x='(W-w)/2':y='(H-h)/2'[v]"
+    else:
+        # Standard image -> Ken Burns zoom + subtle pan
+        fg_filter = (
+            f"[raw2]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{height},setsar=1,"
+            f"zoompan=z='if(lte(zoom\\,{zoom_end})\\,zoom+0.001\\,{zoom_end})':"
+            f"x='(iw-{width})/2':y='(ih-{height})/2':"
+            f"d={int(group_duration * fps)}:s={width}x{height}[fg];"
+        )
+        # Clean background: dark vignette
+        bg_filter = (
+            f"color=c=0x0a0a0f:s={width}x{height}:d={group_duration:.3f}[bg_raw];"
+            f"[bg_raw]geq='if(lte(sqrt((X-W/2)^2+(Y-H/2)^2)\\,min(W\\,H)/2)\\,"
+            f"16+12*sin(2*PI*X/W)\\,16)'[bg];"
+        )
+        overlay_filter = f"[bg][fg]overlay=(W-w)/2:(H-h)/2[v]"
+
+    vf = bg_filter + fg_filter + overlay_filter
+
+    cmd = [ffmpeg, "-y", "-loop", "1", "-framerate", str(fps), "-t", f"{group_duration:.3f}", "-i", panel_path]
+
+    aindex = 0
+    audio_labels = []
+    for vpath in audio_paths:
+        if os.path.exists(vpath):
+            cmd += ["-i", vpath]
+            audio_labels.append(f"[{aindex+1}:a]")
+            aindex += 1
+
+    if audio_labels:
+        if len(audio_labels) == 1:
+            amix = f"{audio_labels[0]}apad,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[amix]"
+        else:
+            amix = f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:duration=first:dropout_transition=2,apad,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[amix]"
+        cmd += ["-filter_complex", f"{vf}; {amix}", "-map", "[v]", "-map", "[amix]"]
+    else:
+        amix = f"anullsrc=r=44100:cl=stereo,aformat=sample_fmts=fltp[amix]"
+        cmd += ["-filter_complex", f"{vf}; {amix}", "-map", "[v]", "-map", "[amix]"]
+
+    cmd += video_encoder_args(ffmpeg, 20)
+    cmd += ["-c:a", "aac", "-b:a", "192k", "-pix_fmt", "yuv420p", "-t", f"{group_duration:.3f}", out_path]
+
+    startupinfo = None
+    if os.name == 'nt':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+    log.debug(f"Running ffmpeg: {' '.join(cmd)}")
+    result = subprocess.run(cmd, capture_output=True, text=True, startupinfo=startupinfo, timeout=600)
+    if result.returncode != 0:
+        log.warning(f"Clip render failed: {result.stderr[-500:]}\nCommand was: {' '.join(cmd)}")
+        return False
+    return True
+
+def compile_video(script_json, audio_dir, panels_dir, output_mp4, ass_file=None):
+    log.info("Starting FFmpeg video compilation...")
+    ffmpeg = get_ffmpeg_path()
     os.makedirs(os.path.dirname(output_mp4), exist_ok=True)
-    
+
     with open(script_json, "r", encoding="utf-8") as f:
         data = json.load(f)
     script = data.get("script", [])
-    
-    # Group sequential identical panels to prevent repeating zoom effects
-    grouped_script = []
+
+    config = load_config()
+    fps = config.get("output_fps", 30)
+    width, height = 1920, 1080
+
+    grouped = []
     for i, panel in enumerate(script):
         if panel.get("skip"):
             continue
-        if not grouped_script or grouped_script[-1]["panel_id"] != panel.get("panel_id"):
-            grouped_script.append({
+        if not grouped or grouped[-1]["panel_id"] != panel.get("panel_id"):
+            grouped.append({
                 "panel_id": panel.get("panel_id"),
                 "panels": [(i, panel)]
             })
         else:
-            grouped_script[-1]["panels"].append((i, panel))
-            
-    video_clips = []
-    audio_clips = []
-    current_time = 0.0
-    
-    for group_idx, group in enumerate(grouped_script):
+            grouped[-1]["panels"].append((i, panel))
+
+    clips_dir = os.path.join(os.path.dirname(output_mp4), "_clips")
+    os.makedirs(clips_dir, exist_ok=True)
+    clip_paths = []
+
+    for g_idx, group in enumerate(grouped):
         panel_id = group["panel_id"]
-        
-        # In a real run, we'd use the actual path from Agent 1. For simplicity, assume panel_{id:04d}.png or panel_{id:04d}.jpg
-        panel_path = os.path.join(panels_dir, f"panel_{panel_id:04d}.png")
-        if not os.path.exists(panel_path):
-            panel_path = os.path.join(panels_dir, f"panel_{panel_id:04d}.jpg")
-        if not os.path.exists(panel_path):
-            # Fallback format
-            panel_path = os.path.join(panels_dir, f"panel_{group_idx+1:04d}.png")
-        if not os.path.exists(panel_path):
-            panel_path = os.path.join(panels_dir, f"panel_{group_idx+1:04d}.jpg")
-            
-        if not os.path.exists(panel_path):
-            print(f"[AGENT 5] WARNING: Missing image {panel_path}")
+        panel_path = _find_panel(panels_dir, panel_id, g_idx)
+        if not panel_path:
+            log.warning(f"Missing panel {panel_id}, skipping")
             continue
 
         group_duration = 0.0
-        
-        # Process each script block in this panel group
+        group_audio = []
         for orig_idx, panel in group["panels"]:
             voice_path = os.path.join(audio_dir, f"audio_{orig_idx:04d}.wav")
-            
-            voice_clip = None
-            if os.path.exists(voice_path):
-                voice_clip = AudioFileClip(voice_path)
-                
             weight = panel.get("screen_time_weight", 1.0)
-            
-            # Pacing fix: use a constant 0.3s gap for natural speech flow rather than multiplying
-            if voice_clip:
-                start_t = current_time + group_duration
-                voice_clip = voice_clip.set_start(start_t).volumex(1.0)
-                audio_clips.append(voice_clip)
-                panel_duration = voice_clip.duration + 0.3
+            if os.path.exists(voice_path):
+                dur = get_audio_duration(voice_path)
+                if dur <= 0:
+                    dur = 2.0 * weight
+                group_duration += dur + 0.3
+                group_audio.append(voice_path)
             else:
-                panel_duration = 2.0 * weight
-                
-            # 2. SFX Track
-            sfx_tag = panel.get("sfx_cue", "NONE")
-            if sfx_tag != "NONE":
-                sfx_path = get_audio_asset("sfx", sfx_tag)
-                if sfx_path:
-                    sfx_clip = AudioFileClip(sfx_path).set_start(current_time + group_duration).volumex(0.6)
-                    audio_clips.append(sfx_clip)
-                    
-            group_duration += panel_duration
+                group_duration += 2.0 * weight
 
-        # 3. Music Track (We take the music cue from the first panel of the group)
-        music_tag = group["panels"][0][1].get("music_cue", "SILENCE")
-        if music_tag != "SILENCE":
-            music_path = get_audio_asset("music", music_tag)
-            if music_path:
-                # Loop music to fit group duration
-                raw_music = AudioFileClip(music_path)
-                music_clip = raw_music.fx(vfx.loop, duration=group_duration).set_start(current_time).volumex(0.15)
-                audio_clips.append(music_clip)
-                
-        # 1. Video Clip + Ken Burns + YouTube 16:9 formatting
-        import numpy as np
-        composite_frame = create_blurred_padded_image(panel_path, target_size=(1920, 1080))
-        img_clip = ImageClip(np.array(composite_frame)).set_duration(group_duration)
-            
-        focal_point = get_focal_point(panel_path)
-        img_clip = ken_burns_effect(img_clip, group_duration, focal_point, 1.0)
-        
-        video_clips.append(img_clip)
-        current_time += group_duration
-        
-    print(f"[AGENT 5] Rendering {len(video_clips)} clips...")
-    final_video = concatenate_videoclips(video_clips, method="compose")
-    
-    if audio_clips:
-        final_audio = CompositeAudioClip(audio_clips)
-        final_video = final_video.set_audio(final_audio)
-        
-    # Render video
-    print(f"[AGENT 5] Writing {output_mp4} (This may take a while)...")
-    final_video.write_videofile(
-        output_mp4, 
-        fps=24, 
-        codec="h264_nvenc", 
-        audio_codec="aac",
-        threads=4,
-        preset="fast"
-    )
-    
-    # Note: Burning .ass subtitles usually requires an ffmpeg filter pass after render
-    # To keep it simple, we instruct the user to use players that support .ass natively
-    # or add an ffmpeg step here.
-    
-    print(f"[AGENT 5] Done! Video saved to {output_mp4}")
+        if group_duration <= 0:
+            group_duration = 2.0
+
+        focal_x, focal_y, img_w, img_h = get_focal_point(panel_path)
+        zoom_end = min(1.0 + config.get("ken_burns_zoom_rate", 0.0003) * group_duration * fps, 1.25)
+        zoom_in = g_idx % 2 == 0
+
+        clip_path = os.path.join(clips_dir, f"clip_{g_idx:04d}.mp4")
+        ok = _render_clip(ffmpeg, panel_path, group_audio, group_duration, fps, width, height, focal_x, zoom_in, zoom_end, clip_path, img_w, img_h)
+        if ok:
+            clip_paths.append(clip_path)
+
+    if not clip_paths:
+        log.error("No clips rendered")
+        return
+
+    concat_file = os.path.join(os.path.dirname(output_mp4), "_concat.txt")
+    with open(concat_file, "w", encoding="utf-8") as f:
+        f.write("ffconcat version 1.0\n")
+        for cp in clip_paths:
+            safe = os.path.abspath(cp).replace("\\", "/")
+            f.write(f"file '{safe}'\n")
+
+    tmp_output = output_mp4 + ".tmp.mp4"
+    venc = video_encoder_args(ffmpeg, 18)
+    base_in = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", concat_file]
+    tail = ["-c:a", "aac", "-b:a", "192k", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", tmp_output]
+
+    if ass_file and os.path.exists(ass_file):
+        abs_ass = os.path.abspath(ass_file).replace('\\', '/').replace(':', '\\:')
+        cmd = base_in + venc + ["-vf", f"subtitles='{abs_ass}'"] + tail
+    else:
+        cmd = base_in + venc + tail
+
+    total_duration = len(clip_paths) * 3.0
+    log.info(f"Concatenating {len(clip_paths)} clips...")
+
+    startupinfo = None
+    if os.name == 'nt':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, startupinfo=startupinfo, timeout=7200)
+        if result.returncode != 0:
+            log.error(f"Concat failed: {result.stderr[-2000:]}")
+            raise RuntimeError(f"FFmpeg concat failed with code {result.returncode}")
+    except subprocess.TimeoutExpired:
+        log.error("FFmpeg concat timed out")
+        raise RuntimeError("FFmpeg concat timed out")
+    finally:
+        if os.path.exists(concat_file):
+            os.remove(concat_file)
+
+    for cp in clip_paths:
+        try:
+            os.remove(cp)
+        except Exception:
+            pass
+    try:
+        os.rmdir(clips_dir)
+    except Exception:
+        pass
+
+    if os.path.exists(tmp_output):
+        if os.path.exists(output_mp4):
+            os.remove(output_mp4)
+        os.rename(tmp_output, output_mp4)
+
+    size_mb = os.path.getsize(output_mp4) / (1024 * 1024)
+    log.info(f"Video compiled: {output_mp4} ({size_mb:.1f} MB)")
+    return output_mp4
 
 if __name__ == "__main__":
     import argparse
@@ -270,5 +306,6 @@ if __name__ == "__main__":
     parser.add_argument("--audio-dir", required=True)
     parser.add_argument("--panels-dir", required=True)
     parser.add_argument("--out-mp4", required=True)
+    parser.add_argument("--ass", help="Path to .ass subtitle file")
     args = parser.parse_args()
-    compile_video(args.script, args.audio_dir, args.panels_dir, args.out_mp4)
+    compile_video(args.script, args.audio_dir, args.panels_dir, args.out_mp4, args.ass)

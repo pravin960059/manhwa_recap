@@ -101,24 +101,6 @@ def run_agent_subprocess(cmd_args, stage_name, success_message):
         else:
             env['PYTHONPATH'] = project_root
 
-        if sys.platform == 'win32':
-            try:
-                import site
-                paths = site.getsitepackages()
-                try:
-                    paths.append(site.getusersitepackages())
-                except AttributeError:
-                    pass
-                for p in paths:
-                    cublas = os.path.join(p, 'nvidia', 'cublas', 'bin')
-                    cudnn = os.path.join(p, 'nvidia', 'cudnn', 'bin')
-                    if os.path.exists(cublas):
-                        env['PATH'] = cublas + os.pathsep + env.get('PATH', '')
-                    if os.path.exists(cudnn):
-                        env['PATH'] = cudnn + os.pathsep + env.get('PATH', '')
-            except Exception as e:
-                log_message(f"[SERVER] Warning: Failed to inject CUDA DLL paths: {e}")
-
         p = subprocess.Popen(
             [sys.executable, '-u'] + cmd_args,
             stdout=subprocess.PIPE,

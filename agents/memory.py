@@ -5,7 +5,168 @@ import json
 import os
 import re
 from datetime import datetime
+from difflib import SequenceMatcher
 from agents.common import load_config
+
+
+GENERIC_LABELS = re.compile(
+    r'^(<[^>]+>|man|woman|person|character|human|unknown|unnamed|crowd|group|speaker|reader|'
+    r'baby|child|dude|figure|narrator|protagonist|enemy|boss|monster|elder|male|female|'
+    r'warrior|knight|mage|rogue|healer|tanker|barbarian|fairy|furry|dwarf|dungeon|bitch|'
+    r'horned creature|pixelated character|muscular character|muscular man|'
+    r'the man|the narrator|the protagonist|the character|'
+    r'old man|older man|young warrior|old warrior|other character|other man|'
+    r'hooded figure|night companion|'
+    r'group of people|barbarians|punchers|young warriors|'
+    r'player|player \d+|man \d+|woman \d+|speaker \d+|'
+    r'male character|female character|unnamed character|manhwa character|'
+    r'man in .*|man behind .*|character in .*|person with .*|'
+    r'white-haired character|purple-haired character|'
+    r'gray dragon|red dragon|'
+    r'warrior \d+|hand|weapon|user|crowd|the barbarian|brown.haired man|another character|'
+    r'young.?man|third man|the crowd|unknown.?man|blonde.?man|white.haired.?swordsman|'
+    r'crown|treasure chest|i was slow to catch on|'
+    r'^\w{1,2}$)\.?$',
+    re.IGNORECASE
+)
+
+DESCRIPTION_PATTERN = re.compile(
+    r'(\b(man|woman|person|character|figure|creature)\b.+\b(with|in|behind|from)\b'
+    r'|^(large|small|tall|short|old|young|muscular|male|female|red-haired|white-haired),?\s)',
+    re.IGNORECASE
+)
+
+HALLUCINATED_NAMES = {
+    'goku', 'eren yeager', 'baki hanma', 'kaneki ken', 'rimuru tempest',
+    'touka kirishima', 'armin arlert', 'gowther', 'kongming', 'koichi',
+    'kuroko', 'hercules', 'rimurio', 'kurogane', 'ryuu',
+    'akira', 'akihito', 'kaito', 'lena', 'sarah', 'john',
+    'lila', 'okoro',
+}
+
+GARBAGE_PATTERNS = re.compile(
+    r'^(tl/n:|qc:|pr:|ts:|rd:|aj:|\?+|survive$|^in$|^step$|^stake$|^zzz$|^serum$|'
+    r'starting transmission|the name.s been|hugme|missile|bene[bp]|reget|consol|200year|'
+    r'dungeon and stone|hjh|'
+    r'warrior \d+|hand$|weapon$|user$|crowd|the barbarian$|brown.haired man$|another character$|'
+    r'young.?man$|third man$|the crowd$|unknown.?man$|blonde.?man$|white.haired.?swordsman$|'
+    r'crown$|treasure chest$|i was slow to catch on$|'
+    r'^\w{1,2}$)',  # Single/double letter names like "W-"
+    re.IGNORECASE
+)
+
+
+def validate_character_name(name, existing_catalog=None):
+    if not name or not isinstance(name, str):
+        return None
+    name = name.strip().rstrip('.')
+    if len(name) < 2 or len(name) > 40:
+        return None
+    # Check dedup early so "AYNAR" resolves to existing "Aynar" before rejection
+    if existing_catalog:
+        canonical = _find_duplicate(name, existing_catalog)
+        if canonical:
+            return canonical
+    if GENERIC_LABELS.match(name):
+        return None
+    if DESCRIPTION_PATTERN.search(name):
+        return None
+    if name.lower() in HALLUCINATED_NAMES:
+        return None
+    if GARBAGE_PATTERNS.match(name):
+        return None
+    upper_ratio = sum(1 for c in name if c.isupper()) / max(len(name), 1)
+    if len(name) > 4 and upper_ratio > 0.8 and ' ' not in name:
+        return None
+    return name
+
+
+def _find_duplicate(name, catalog):
+    name_lower = name.lower().rstrip('.').strip()
+    for existing in catalog:
+        existing_lower = existing.lower().rstrip('.').strip()
+        if name_lower == existing_lower:
+            return existing
+        ratio = SequenceMatcher(None, name_lower, existing_lower).ratio()
+        if ratio > 0.85 and len(name) > 3:
+            return existing
+        # "Bjorn Jandel" or "Jandel's Son, Bjorn" should match "Bjorn"
+        if existing_lower in name_lower.split() or existing_lower in name_lower.replace("'s ", " ").replace(",", "").split():
+            return existing
+    return None
+
+
+def cleanup_character_catalog(series_name):
+    mem = load_memory(series_name)
+    catalog = mem.get("character_catalog", {})
+    cleaned = {}
+    removed = []
+    for name, info in catalog.items():
+        valid = validate_character_name(name, cleaned)
+        if valid and valid not in cleaned:
+            cleaned[valid] = info
+        elif valid and valid in cleaned:
+            existing = cleaned[valid]
+            existing["appearances"] = existing.get("appearances", 0) + info.get("appearances", 0)
+            existing["last_chapter_visible"] = max(
+                existing.get("last_chapter_visible", 0), info.get("last_chapter_visible", 0)
+            )
+            for k, v in info.get("relationships", {}).items():
+                existing.setdefault("relationships", {})[k] = v
+        else:
+            removed.append(name)
+    mem["character_catalog"] = cleaned
+    if "character_graph" in mem:
+        graph = mem["character_graph"]
+        graph["nodes"] = {k: v for k, v in graph.get("nodes", {}).items() if validate_character_name(k)}
+        graph["edges"] = [
+            e for e in graph.get("edges", [])
+            if validate_character_name(e.get("source")) and validate_character_name(e.get("target"))
+        ]
+    save_memory(series_name, mem)
+    return {"kept": len(cleaned), "removed": len(removed), "removed_names": removed}
+
+
+def compact_graph_context(series_name, max_chars=2000):
+    mem = load_memory(series_name)
+    catalog = mem.get("character_catalog", {})
+    graph = mem.get("character_graph", {})
+
+    verified = {}
+    for name, info in catalog.items():
+        if info.get("appearances", 0) >= 2 or info.get("role") == "major":
+            verified[name] = info
+
+    if not verified:
+        return ""
+
+    lines = ["[CHARACTERS]"]
+    for name, info in sorted(verified.items(), key=lambda x: -x[1].get("appearances", 0)):
+        role = info.get("role", "?")[0].upper()
+        gender = info.get("gender", "?")[0]
+        first = info.get("first_appeared_chapter", "?")
+        last = info.get("last_chapter_visible", first)
+        ch_range = f"ch{first}" if first == last else f"ch{first}-{last}"
+        parts = [f"{name}[{role},{gender},{ch_range}]"]
+        rels = info.get("relationships", {})
+        if rels:
+            rel_strs = [f"{k}:{v}" for k, v in list(rels.items())[:3]]
+            parts.append("(" + ",".join(rel_strs) + ")")
+        lines.append(" ".join(parts))
+
+    edges = graph.get("edges", [])
+    if edges:
+        lines.append("[RELATIONS]")
+        for e in sorted(edges, key=lambda x: -x.get("strength", 0))[:10]:
+            src = e.get("source", "?")
+            tgt = e.get("target", "?")
+            if src in verified or tgt in verified:
+                lines.append(f"{src} --{e.get('type','?')}(str:{e.get('strength',5)})--> {tgt}")
+
+    result = "\n".join(lines)
+    if len(result) > max_chars:
+        result = result[:max_chars].rsplit("\n", 1)[0]
+    return result
 
 
 def memory_path(series_name: str):
@@ -104,26 +265,28 @@ def get_emotion_arc_trend(series_name: str) -> str:
 def update_chapter(series_name: str, chapter_number: int, chapter_data: dict):
     mem = load_memory(series_name)
     
-    # 1. Update Character Catalog
+    # 1. Update Character Catalog (with validation)
     for name, char_info in chapter_data.get("new_characters", {}).items():
-        if name not in mem["character_catalog"]:
-            mem["character_catalog"][name] = {
+        valid_name = validate_character_name(name, mem["character_catalog"])
+        if not valid_name:
+            continue
+
+        if valid_name not in mem["character_catalog"]:
+            mem["character_catalog"][valid_name] = {
                 "first_appeared_chapter": chapter_number,
                 "role": char_info.get("role", "Unknown"),
                 "gender": char_info.get("gender", "Unknown"),
                 "relationships": char_info.get("relationships", {})
             }
-        
-        # Merge dicts
-        mem["character_catalog"][name].update(char_info)
-        # Ensure relationships persist and merge
+
+        mem["character_catalog"][valid_name].update(char_info)
         if "relationships" in char_info:
-            mem["character_catalog"][name]["relationships"] = {
-                **mem["character_catalog"][name].get("relationships", {}),
+            mem["character_catalog"][valid_name]["relationships"] = {
+                **mem["character_catalog"][valid_name].get("relationships", {}),
                 **char_info["relationships"]
             }
-            
-        mem["character_catalog"][name]["last_chapter_visible"] = chapter_number
+
+        mem["character_catalog"][valid_name]["last_chapter_visible"] = chapter_number
         
     # 2. Update Locations
     for loc_name, loc_info in chapter_data.get("locations", {}).items():
@@ -230,3 +393,293 @@ def get_expanded_context(series_name: str) -> str:
         context_lines.append(f"- {timeline}")
         
     return "\n".join(context_lines)
+
+
+def init_character_graph():
+    return {"nodes": {}, "edges": []}
+
+
+def get_character_graph(series_name):
+    mem = load_memory(series_name)
+    if "character_graph" not in mem:
+        mem["character_graph"] = init_character_graph()
+        save_memory(series_name, mem)
+    return mem["character_graph"]
+
+
+def update_character_graph(series_name, chapter_number, chars_data):
+    mem = load_memory(series_name)
+    if "character_graph" not in mem:
+        mem["character_graph"] = init_character_graph()
+    graph = mem["character_graph"]
+
+    for name, char_info in chars_data.get("new_characters", {}).items():
+        valid_name = validate_character_name(name, graph.get("nodes", {}))
+        if not valid_name:
+            continue
+        node = graph["nodes"].setdefault(valid_name, {
+            "name": valid_name,
+            "first_seen": chapter_number,
+            "roles": [],
+            "aliases": [],
+            "gender": "unknown",
+            "last_seen": chapter_number,
+            "appearance_count": 0,
+        })
+        node["last_seen"] = chapter_number
+        node["appearance_count"] = node.get("appearance_count", 0) + 1
+        role = char_info.get("role")
+        if role and role not in node.get("roles", []):
+            node.setdefault("roles", []).append(role)
+        gender = char_info.get("gender")
+        if gender and gender != "unknown":
+            node["gender"] = gender
+
+    for rel in chars_data.get("relationships", []):
+        src = validate_character_name(rel["source"], graph.get("nodes", {}))
+        tgt = validate_character_name(rel["target"], graph.get("nodes", {}))
+        if not src or not tgt:
+            continue
+        existing = next(
+            (e for e in graph["edges"] if {e["source"], e["target"]} == {src, tgt}),
+            None
+        )
+        if existing:
+            existing["last_seen"] = chapter_number
+            existing["strength"] = rel.get("strength", existing.get("strength", 5))
+            if "history" not in existing:
+                existing["history"] = []
+            existing["history"].append({
+                "chapter": chapter_number,
+                "type": rel.get("type"),
+                "change": rel.get("change_this_chapter", "unchanged"),
+            })
+        else:
+            graph["edges"].append({
+                "source": src,
+                "target": tgt,
+                "type": rel.get("type", "unknown"),
+                "strength": rel.get("strength", 5),
+                "first_seen": chapter_number,
+                "last_seen": chapter_number,
+                "history": [{
+                    "chapter": chapter_number,
+                    "type": rel.get("type"),
+                    "change": rel.get("change_this_chapter", "first_seen"),
+                }],
+            })
+
+    save_memory(series_name, mem)
+
+
+def export_memory_html(series_name, output_path=None):
+    """Export character memory as an interactive D3.js force-directed graph HTML."""
+    mem = load_memory(series_name)
+    catalog = mem.get("character_catalog", {})
+    graph = mem.get("character_graph", {})
+
+    if not output_path:
+        safe_name = re.sub(r'[<>:"/\\|?*]', '_', str(series_name)).strip()
+        output_path = os.path.join("workspace", "projects", safe_name, "memory_graph.html")
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    nodes_data = []
+    node_ids = set()
+    for name, info in catalog.items():
+        appearances = info.get("appearances", info.get("appearance_count", 1))
+        if appearances < 1:
+            continue
+        role = info.get("role", "unknown").lower()
+        node_ids.add(name)
+        nodes_data.append({
+            "id": name,
+            "appearances": appearances,
+            "role": role,
+            "gender": info.get("gender", "unknown"),
+            "first_chapter": info.get("first_appeared_chapter", "?"),
+            "last_chapter": info.get("last_chapter_visible", "?"),
+            "relationships": info.get("relationships", {}),
+            "aliases": info.get("aliases", []),
+            "description": info.get("description", ""),
+        })
+
+    for name, node in graph.get("nodes", {}).items():
+        if name not in node_ids:
+            node_ids.add(name)
+            nodes_data.append({
+                "id": name,
+                "appearances": node.get("appearance_count", 1),
+                "role": (node.get("roles", ["unknown"]) or ["unknown"])[0].lower(),
+                "gender": node.get("gender", "unknown"),
+                "first_chapter": node.get("first_seen", "?"),
+                "last_chapter": node.get("last_seen", "?"),
+                "relationships": {},
+                "aliases": node.get("aliases", []),
+                "description": "",
+            })
+
+    edges_data = []
+    for edge in graph.get("edges", []):
+        src, tgt = edge.get("source"), edge.get("target")
+        if src in node_ids and tgt in node_ids:
+            edges_data.append({
+                "source": src,
+                "target": tgt,
+                "type": edge.get("type", "unknown"),
+                "strength": edge.get("strength", 5),
+            })
+
+    nodes_json = json.dumps(nodes_data, ensure_ascii=False)
+    edges_json = json.dumps(edges_data, ensure_ascii=False)
+    total_chapters = mem.get("total_chapters_processed", 0)
+    title = mem.get("series_title", series_name)
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>{title} — Character Memory Graph</title>
+<style>
+* {{ margin: 0; padding: 0; box-sizing: border-box; }}
+body {{ background: #0d1117; color: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; overflow: hidden; }}
+#header {{ position: fixed; top: 0; left: 0; right: 0; padding: 12px 20px; background: rgba(13,17,23,0.9); border-bottom: 1px solid #30363d; z-index: 10; display: flex; justify-content: space-between; align-items: center; }}
+#header h1 {{ font-size: 16px; color: #58a6ff; }}
+#header .stats {{ font-size: 13px; color: #8b949e; }}
+#graph {{ width: 100vw; height: 100vh; }}
+#panel {{ position: fixed; top: 50px; right: 0; width: 320px; background: #161b22; border-left: 1px solid #30363d; padding: 20px; height: calc(100vh - 50px); overflow-y: auto; transform: translateX(100%); transition: transform 0.3s; z-index: 5; }}
+#panel.open {{ transform: translateX(0); }}
+#panel h2 {{ color: #58a6ff; font-size: 18px; margin-bottom: 12px; }}
+#panel .field {{ margin-bottom: 10px; }}
+#panel .label {{ color: #8b949e; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }}
+#panel .value {{ color: #c9d1d9; font-size: 14px; margin-top: 2px; }}
+#panel .rel {{ background: #21262d; border-radius: 6px; padding: 8px 10px; margin: 4px 0; font-size: 13px; }}
+#legend {{ position: fixed; bottom: 16px; left: 16px; background: rgba(22,27,34,0.9); border: 1px solid #30363d; border-radius: 8px; padding: 12px 16px; font-size: 12px; z-index: 10; }}
+#legend .item {{ display: flex; align-items: center; gap: 8px; margin: 4px 0; }}
+#legend .dot {{ width: 12px; height: 12px; border-radius: 50%; }}
+.link {{ stroke-opacity: 0.4; }}
+.link:hover {{ stroke-opacity: 1; }}
+.node text {{ font-size: 11px; fill: #c9d1d9; pointer-events: none; text-anchor: middle; }}
+</style>
+</head>
+<body>
+<div id="header">
+  <h1>{title}</h1>
+  <div class="stats">{len(nodes_data)} characters &middot; {len(edges_data)} relationships &middot; {total_chapters} chapters</div>
+</div>
+<svg id="graph"></svg>
+<div id="panel">
+  <h2 id="p-name"></h2>
+  <div class="field"><div class="label">Role</div><div class="value" id="p-role"></div></div>
+  <div class="field"><div class="label">Gender</div><div class="value" id="p-gender"></div></div>
+  <div class="field"><div class="label">Chapters</div><div class="value" id="p-chapters"></div></div>
+  <div class="field"><div class="label">Appearances</div><div class="value" id="p-app"></div></div>
+  <div class="field"><div class="label">Aliases</div><div class="value" id="p-aliases"></div></div>
+  <div class="field"><div class="label">Description</div><div class="value" id="p-desc"></div></div>
+  <div class="field"><div class="label">Relationships</div><div id="p-rels"></div></div>
+</div>
+<div id="legend">
+  <div class="item"><div class="dot" style="background:#f0883e"></div> Protagonist</div>
+  <div class="item"><div class="dot" style="background:#da3633"></div> Antagonist</div>
+  <div class="item"><div class="dot" style="background:#58a6ff"></div> Supporting</div>
+  <div class="item"><div class="dot" style="background:#8b949e"></div> Minor/Unknown</div>
+</div>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script>
+const nodes = {nodes_json};
+const links = {edges_json};
+const roleColor = {{protagonist:'#f0883e',antagonist:'#da3633',supporting:'#58a6ff',major:'#58a6ff',minor:'#8b949e',unknown:'#8b949e'}};
+const w = window.innerWidth, h = window.innerHeight;
+const svg = d3.select('#graph').attr('width',w).attr('height',h);
+const g = svg.append('g');
+svg.call(d3.zoom().scaleExtent([0.2,5]).on('zoom', e => g.attr('transform', e.transform)));
+
+const sim = d3.forceSimulation(nodes)
+  .force('link', d3.forceLink(links).id(d=>d.id).distance(d => 120 - d.strength * 8))
+  .force('charge', d3.forceManyBody().strength(-200))
+  .force('center', d3.forceCenter(w/2, h/2))
+  .force('collision', d3.forceCollide().radius(d => Math.sqrt(d.appearances)*6 + 20));
+
+const link = g.append('g').selectAll('line').data(links).join('line')
+  .attr('class','link').attr('stroke','#30363d').attr('stroke-width', d => Math.max(1, d.strength/3));
+
+const linkLabel = g.append('g').selectAll('text').data(links).join('text')
+  .attr('font-size','9px').attr('fill','#484f58').attr('text-anchor','middle')
+  .text(d => d.type !== 'unknown' ? d.type : '');
+
+const node = g.append('g').selectAll('g').data(nodes).join('g').attr('class','node')
+  .call(d3.drag().on('start',(e,d)=>{{if(!e.active)sim.alphaTarget(0.3).restart();d.fx=d.x;d.fy=d.y;}})
+    .on('drag',(e,d)=>{{d.fx=e.x;d.fy=e.y;}})
+    .on('end',(e,d)=>{{if(!e.active)sim.alphaTarget(0);d.fx=null;d.fy=null;}}));
+
+node.append('circle')
+  .attr('r', d => Math.max(8, Math.sqrt(d.appearances)*5))
+  .attr('fill', d => roleColor[d.role] || '#8b949e')
+  .attr('stroke','#0d1117').attr('stroke-width',2)
+  .style('cursor','pointer');
+
+node.append('text').attr('dy', d => Math.max(8, Math.sqrt(d.appearances)*5) + 14).text(d=>d.id);
+
+node.on('click', (e, d) => {{
+  const p = document.getElementById('panel');
+  p.classList.add('open');
+  document.getElementById('p-name').textContent = d.id;
+  document.getElementById('p-role').textContent = d.role;
+  document.getElementById('p-gender').textContent = d.gender;
+  document.getElementById('p-chapters').textContent = d.first_chapter + (d.last_chapter !== d.first_chapter ? ' → ' + d.last_chapter : '');
+  document.getElementById('p-app').textContent = d.appearances;
+  document.getElementById('p-aliases').textContent = (d.aliases||[]).join(', ') || '—';
+  document.getElementById('p-desc').textContent = d.description || '—';
+  const rels = document.getElementById('p-rels');
+  rels.innerHTML = '';
+  links.filter(l => l.source.id === d.id || l.target.id === d.id).forEach(l => {{
+    const other = l.source.id === d.id ? l.target.id : l.source.id;
+    const div = document.createElement('div');
+    div.className = 'rel';
+    div.textContent = other + ' — ' + l.type + ' (str: ' + l.strength + ')';
+    rels.appendChild(div);
+  }});
+  const charRels = d.relationships || {{}};
+  Object.entries(charRels).forEach(([k,v]) => {{
+    if (!rels.querySelector('[data-r="'+k+'"]')) {{
+      const div = document.createElement('div');
+      div.className = 'rel'; div.dataset.r = k;
+      div.textContent = k + ' — ' + v;
+      rels.appendChild(div);
+    }}
+  }});
+  if (!rels.children.length) rels.innerHTML = '<div class="rel">No known relationships</div>';
+}});
+
+svg.on('click', e => {{ if (e.target === svg.node()) document.getElementById('panel').classList.remove('open'); }});
+
+sim.on('tick', () => {{
+  link.attr('x1',d=>d.source.x).attr('y1',d=>d.source.y).attr('x2',d=>d.target.x).attr('y2',d=>d.target.y);
+  linkLabel.attr('x',d=>(d.source.x+d.target.x)/2).attr('y',d=>(d.source.y+d.target.y)/2);
+  node.attr('transform',d=>`translate(${{d.x}},${{d.y}})`);
+}});
+</script>
+</body>
+</html>"""
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return output_path
+
+
+def graph_to_context(series_name):
+    graph = get_character_graph(series_name)
+    lines = ["### CHARACTER RELATIONSHIP GRAPH:"]
+    for edge in graph.get("edges", []):
+        lines.append(
+            f"- {edge['source']} --[{edge['type']} (str:{edge['strength']})]--> {edge['target']}"
+        )
+    connection_counts = {}
+    for e in graph.get("edges", []):
+        connection_counts[e["source"]] = connection_counts.get(e["source"], 0) + 1
+        connection_counts[e["target"]] = connection_counts.get(e["target"], 0) + 1
+    top = sorted(connection_counts.items(), key=lambda x: -x[1])[:3]
+    if top:
+        lines.append("Key characters by connection density:")
+        for name, count in top:
+            lines.append(f"- {name} ({count} relationships)")
+    return "\n".join(lines)

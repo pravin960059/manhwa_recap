@@ -4,8 +4,6 @@ Split long audio into chunks, transcribe each with faster-whisper, merge SRT.
 import os, sys, glob, math, json, tempfile, subprocess, shutil
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agents.cuda_path_setup import inject_cuda_dlls
-inject_cuda_dlls()
 from faster_whisper import WhisperModel
 from agents.common import get_workspace_dir
 
@@ -49,12 +47,10 @@ def run(audio_file=None, output_file=None):
             ], capture_output=True, check=True)
             chunk_files.append(out)
 
-        print("[AGENT 4] Initializing WhisperModel...")
-        try:
-            model = WhisperModel("small", device="cuda", compute_type="float16")
-        except Exception as e:
-            print(f"[AGENT 4] GPU failed ({e}), trying CPU...")
-            model = WhisperModel("small", device="cpu", compute_type="int8")
+        # No NVIDIA GPU on this machine (Intel Core Ultra iGPU + NPU); go straight to
+        # optimized CPU int8 instead of attempting — and failing — a CUDA load every run.
+        print("[AGENT 4] Initializing WhisperModel (CPU int8)...")
+        model = WhisperModel("small", device="cpu", compute_type="int8")
 
         all_segments = []
         subtitle_index = 1

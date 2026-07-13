@@ -11,21 +11,44 @@ import json
 import glob
 import math
 from PIL import Image
+import cv2
+import numpy as np
+
+
+# Constants for panel detection
+MIN_PANEL_HEIGHT = 150  # Increased from 100 to filter noise
+MIN_PANEL_WIDTH = 200   # Minimum width to avoid thin fragments
+MIN_PANEL_AREA = 30000  # Minimum area (px^2) to consider a valid panel
+MIN_GUTTER = 4          # Consecutive background rows to split panels (increased from 3)
+BG_RATIO_THRESH = 0.985 # Background threshold for row detection (increased from 0.98)
+THRESHOLD = 30          # Pixel difference threshold for content detection (increased from 20)
+TRIM_MARGIN = 15        # Margin to keep around content after trimming
+TRIM_THRESHOLD = 25     # Pixel diff for trim content detection
+TRIM_BG_RATIO = 0.95    # Background ratio for trim
 
 
 def _detect_bg_color(img):
-    """Detect background color from image corners."""
+    """Detect background color from image corners and edges."""
     w, h = img.size
+    # Sample multiple points on edges for more robust detection
     corners = [
         img.getpixel((0, 0)),
         img.getpixel((w - 1, 0)),
         img.getpixel((0, h - 1)),
         img.getpixel((w - 1, h - 1)),
     ]
-    return max(set(corners), key=corners.count)
+    # Also sample mid-edge points
+    edges = [
+        img.getpixel((w // 2, 0)),
+        img.getpixel((w // 2, h - 1)),
+        img.getpixel((0, h // 2)),
+        img.getpixel((w - 1, h // 2)),
+    ]
+    all_samples = corners + edges
+    return max(set(all_samples), key=all_samples.count)
 
 
-def trim_whitespace(img_path_or_img, margin=8, threshold=25, bg_ratio=0.95):
+def trim_whitespace(img_path_or_img, margin=TRIM_MARGIN, threshold=TRIM_THRESHOLD, bg_ratio=TRIM_BG_RATIO):
     """
     Crop out excess whitespace/gutter area from a panel image.
     Scans from all 4 edges inward to find the first content row/column.
@@ -37,7 +60,7 @@ def trim_whitespace(img_path_or_img, margin=8, threshold=25, bg_ratio=0.95):
         img = img_path_or_img.convert("RGB")
 
     w, h = img.size
-    if w < 10 or h < 10:
+    if w < MIN_PANEL_WIDTH or h < MIN_PANEL_HEIGHT:
         return img
 
     bg_color = _detect_bg_color(img)
@@ -197,11 +220,14 @@ def merge_panels(panel_paths, start_idx, end_idx, output_dir, base_name="merged"
     return out_path
 
 
-def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20):
+def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20, protected_ranges=None):
     """
     Find the row near target_y that is closest to being a solid background row.
     This avoids cutting characters or speech bubbles in half.
     """
+    if protected_ranges is None:
+        protected_ranges = []
+
     width, height = img.size
     y_min = max(0, target_y - window)
     y_max = min(height - 1, target_y + window)
@@ -210,6 +236,11 @@ def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20):
     best_y_list = []
 
     for y in range(y_min, y_max + 1):
+        # Check if this row intersects a protected bubble/character contour
+        is_protected = any(py1 <= y <= py2 for py1, py2 in protected_ranges)
+        if is_protected:
+            continue # Heavily penalize cutting through protected contours
+
         bg_pixels = 0
         step = max(1, width // 200)
         samples = 0
@@ -233,6 +264,43 @@ def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20):
     return target_y
 
 
+def get_protected_y_ranges(img_pil):
+    try:
+        open_cv_image = np.array(img_pil)
+        gray = cv2.cvtColor(open_cv_image, cv2.COLOR_RGB2GRAY)
+
+        # Method 1: Adaptive threshold (catches content on non-white backgrounds)
+        adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                          cv2.THRESH_BINARY_INV, 21, 10)
+        # Method 2: Canny edge detection (catches colored characters)
+        edges = cv2.Canny(gray, 50, 150)
+        edges_dilated = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=2)
+
+        combined = cv2.bitwise_or(adaptive, edges_dilated)
+        contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        protected = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w > 30 and h > 50:
+                protected.append((y, y + h))
+
+        # Merge close ranges (within 60px) to avoid cutting between head and body
+        if protected:
+            protected.sort()
+            merged = [protected[0]]
+            for start, end in protected[1:]:
+                prev_start, prev_end = merged[-1]
+                if start - prev_end < 60:
+                    merged[-1] = (prev_start, max(prev_end, end))
+                else:
+                    merged.append((start, end))
+            protected = merged
+
+        return protected
+    except Exception:
+        return []
+
 def split_tall_image_smart(img, bg_color, y_start, y_end, output_dir, start_index=1):
     """
     Smartly split a tall image section into smaller panels (<= 1200px height)
@@ -243,22 +311,28 @@ def split_tall_image_smart(img, bg_color, y_start, y_end, output_dir, start_inde
     cropped_paths = []
     panel_index = start_index
 
-    while (y_end - current_y) > 1200:
+    # Detect all speech bubbles and character boundaries in the entire segment
+    segment_img = img.crop((0, y_start, width, y_end))
+    protected_local = get_protected_y_ranges(segment_img)
+    protected_global = [(y1 + y_start, y2 + y_start) for y1, y2 in protected_local]
+
+    overlap_px = 40
+
+    while (y_end - current_y) > 2000:
         remaining_h = y_end - current_y
         remaining_splits = math.ceil(remaining_h / 1000)
         target_step = remaining_h // remaining_splits
 
         target_y = current_y + target_step
-        # Find best cut row around target_y
-        window_size = min(200, target_step // 2)
-        cut_y = find_best_cut_row(img, bg_color, target_y, window=window_size)
+        window_size = min(600, target_step // 2)
+        cut_y = find_best_cut_row(img, bg_color, target_y, window=window_size, protected_ranges=protected_global)
 
-        # Ensure we don't get stuck in an infinite loop
         if cut_y <= current_y:
             cut_y = current_y + target_step
 
-        # Crop [current_y, cut_y]
-        cropped = img.crop((0, current_y, width, cut_y))
+        # Add overlap so partial characters appear in at least one full panel
+        crop_end = min(cut_y + overlap_px, y_end)
+        cropped = img.crop((0, current_y, width, crop_end))
         cropped = trim_whitespace(cropped)
         out_path = os.path.join(output_dir, f"panel_{str(panel_index).zfill(3)}.png")
         cropped.save(out_path)
@@ -297,8 +371,8 @@ def crop_panels(image_path, output_dir, start_index=1, enable_merge=True):
 
     # Analyze row by row for panel detection
     is_row_bg = []
-    threshold = 20
-    bg_ratio_thresh = 0.98
+    threshold = THRESHOLD
+    bg_ratio_thresh = BG_RATIO_THRESH
 
     for y in range(height):
         bg_pixels = 0
@@ -315,8 +389,6 @@ def crop_panels(image_path, output_dir, start_index=1, enable_merge=True):
 
     # Group non-bg rows into contiguous panel blocks
     # Require MIN_GUTTER consecutive bg rows to trigger a panel boundary
-    MIN_GUTTER = 3
-    MIN_PANEL_HEIGHT = 100
     panels = []
     in_panel = False
     start_y = 0
@@ -353,7 +425,7 @@ def crop_panels(image_path, output_dir, start_index=1, enable_merge=True):
     # No panels detected — split tall image
     if not panels:
         print("[PANEL CROPPER] No distinct whitespace gaps detected. Splitting tall image.")
-        if height > 1200:
+        if height > 2000:
             paths = split_tall_image_smart(img, bg_color, 0, height, output_dir, start_index=panel_index)
             cropped_paths.extend(paths)
         else:
@@ -364,22 +436,29 @@ def crop_panels(image_path, output_dir, start_index=1, enable_merge=True):
 
     # Crop each panel with whitespace trimming
     for start_y, end_y in panels:
-        margin = 15
+        margin = TRIM_MARGIN
         y0 = max(0, start_y - margin)
         y1 = min(height, end_y + margin)
         panel_h = y1 - y0
 
-        if panel_h > 1200:
+        if panel_h > 2000:
             paths = split_tall_image_smart(img, bg_color, y0, y1, output_dir, start_index=panel_index)
             cropped_paths.extend(paths)
             panel_index += len(paths)
         else:
             cropped = img.crop((0, y0, width, y1))
             cropped = trim_whitespace(cropped)
-            out_path = os.path.join(output_dir, f"panel_{str(panel_index).zfill(3)}.png")
-            cropped.save(out_path)
-            cropped_paths.append(out_path)
-            panel_index += 1
+            # Filter out noise: check minimum dimensions and area
+            if cropped.width >= MIN_PANEL_WIDTH and cropped.height >= MIN_PANEL_HEIGHT:
+                if cropped.width * cropped.height >= MIN_PANEL_AREA:
+                    out_path = os.path.join(output_dir, f"panel_{str(panel_index).zfill(3)}.png")
+                    cropped.save(out_path)
+                    cropped_paths.append(out_path)
+                    panel_index += 1
+                else:
+                    print(f"[PANEL CROPPER] Skipping small panel {panel_index}: {cropped.width}x{cropped.height} (area < {MIN_PANEL_AREA})")
+            else:
+                print(f"[PANEL CROPPER] Skipping thin panel {panel_index}: {cropped.width}x{cropped.height}")
 
     return cropped_paths
 
@@ -442,7 +521,21 @@ def post_process_panels(panel_dir, output_dir=None):
         panel_paths = trimmed_paths
         print("[PANEL CROPPER] No split-panel merges detected.")
 
-    # Step 3: Build metadata
+    # Step 3: Filter out small noise panels (area < MIN_PANEL_AREA)
+    filtered_paths = []
+    for p in panel_paths:
+        try:
+            im = Image.open(p)
+            if im.width * im.height >= MIN_PANEL_AREA and im.width >= MIN_PANEL_WIDTH and im.height >= MIN_PANEL_HEIGHT:
+                filtered_paths.append(p)
+            else:
+                print(f"[PANEL CROPPER] Filtering out noise panel: {p} ({im.width}x{im.height})")
+            im.close()
+        except Exception:
+            filtered_paths.append(p)
+    panel_paths = filtered_paths
+
+    # Step 4: Build metadata
     metadata = []
     for i, p in enumerate(panel_paths):
         try:
