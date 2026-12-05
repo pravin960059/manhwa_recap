@@ -1,0 +1,11 @@
+{
+  "channel_name": "Manhwa Star",
+  "binge_playlist_id": "PLXwCSZmV2tKc",
+  "default_privacy": "unlisted",
+  "peak_publish_ist": "21:00",
+  "caption_mode": "soft_srt",
+  "max_title_chars_mobile_safe": 72,
+  "max_title_chars_hard": 95,
+  "max_hashtags": 4,
+  "max_tag_chars": 480
+}

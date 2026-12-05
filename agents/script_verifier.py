@@ -183,3 +183,105 @@ class ScriptVerifier:
             if action_summary:
                 return f"{chars_str} confront each other, {action_summary.lower().rstrip('.')}."
             return f"{chars_str} face one another as tension mounts."
+
+
+HONORIFIC_PATTERNS = [
+    (re.compile(r"\b([A-Z][a-z]+)-(?:sama|san|chan|kun|dono|nim)\b"), r"\1"),
+    (re.compile(r"\b([A-Z][a-z]+)\s+Onee-(?:chan|sama)\b", re.IGNORECASE), r"Sister \1"),
+    (re.compile(r"\bOnee-(?:chan|sama)\b", re.IGNORECASE), "older sister"),
+]
+
+RAW_SFX_RE = re.compile(
+    r"(?:,\s*)?\b(?:uwo+o+|gya+a+|mmph+|ugh+|heh+|tch+|grr+|argh+|kya+a+)[!?]*\b",
+    re.IGNORECASE,
+)
+
+SEAM_PHRASE_PATTERNS = [
+    re.compile(r"^Right where we left off,?\s*", re.IGNORECASE),
+    re.compile(r"^The\s+[\w\s']+?\s+saga continues,?\s*", re.IGNORECASE),
+    re.compile(r"\s*But\s+(?:what|how)\s+[^.?!]{8,90}\?\s*$", re.IGNORECASE),
+    re.compile(r"\s*the story continues\.{0,3}\s*$", re.IGNORECASE),
+]
+
+OCR_TYPO_FIXES = {
+    r"\bthe malone\b": "them alone",
+    r"\bPelled by\b": "Propelled by",
+    r"\bI myself needs\b": "I myself need",
+    r"\bNo,\s*his bastard\b": "No, you bastard",
+}
+
+
+@dataclass
+class VerificationReport:
+    passed: bool
+    cleaned_beats: List[Dict[str, Any]]
+    hard_errors: List[str]
+    warnings: List[str]
+
+
+def sanitize_and_verify_chapter(
+    beats: List[Dict[str, Any]],
+    story_state: Dict[str, Any],
+    chapter_num: int,
+    total_chapters: int,
+    is_compilation: bool = True,
+) -> VerificationReport:
+    """Deterministic sanitizer + blocking validator before TTS synthesis."""
+    alias_map: List[Tuple[re.Pattern, str]] = []
+    mc = story_state.get("protagonist", {})
+    for alias in sorted(mc.get("aliases_to_normalize", []), key=len, reverse=True):
+        alias_map.append((re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE), mc["canonical_name"]))
+    for ch in story_state.get("characters", []):
+        for alias in sorted(ch.get("aliases", []), key=len, reverse=True):
+            alias_map.append((re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE), ch["name"]))
+
+    female_names = {c["name"] for c in story_state.get("characters", []) if c.get("gender") == "female"}
+    male_names = {c["name"] for c in story_state.get("characters", []) if c.get("gender") == "male"}
+
+    cleaned = []
+    hard_errors = []
+    warnings = []
+
+    for i, beat in enumerate(beats):
+        text = str(beat.get("narration", "")).strip()
+
+        for pat, canonical in alias_map:
+            text = pat.sub(canonical, text)
+
+        for pat, repl in HONORIFIC_PATTERNS:
+            text = pat.sub(repl, text)
+        text = RAW_SFX_RE.sub("", text)
+        for typo_pat, fix in OCR_TYPO_FIXES.items():
+            text = re.sub(typo_pat, fix, text)
+
+        if is_compilation:
+            if i == 0 and chapter_num > 1:
+                for pat in SEAM_PHRASE_PATTERNS[:2]:
+                    text = pat.sub("", text)
+            if i == len(beats) - 1 and chapter_num < total_chapters:
+                for pat in SEAM_PHRASE_PATTERNS[2:]:
+                    text = pat.sub("", text)
+
+        text = re.sub(r"\s{2,}", " ", text).strip()
+        text = re.sub(r"\s+([,!?\.])", r"\1", text).strip(" ,")
+        if text:
+            text = text[0].upper() + text[1:]
+
+        for fname in female_names:
+            if re.search(rf"\b(?:father|brother|uncle|son|king|lord|master)[,\s]+{re.escape(fname)}\b", text, re.IGNORECASE):
+                hard_errors.append(f"Beat {i}: Female character '{fname}' given male title/relation: '{text}'")
+        for mname in male_names:
+            if re.search(rf"\b(?:mother|sister|aunt|daughter|queen|lady)[,\s]+{re.escape(mname)}\b", text, re.IGNORECASE):
+                hard_errors.append(f"Beat {i}: Male character '{mname}' given female title/relation: '{text}'")
+
+        if len(text.split()) < 4:
+            warnings.append(f"Beat {i} very short ({text!r}); consider merging with neighbor.")
+
+        cleaned.append({**beat, "narration": text})
+
+    return VerificationReport(
+        passed=len(hard_errors) == 0,
+        cleaned_beats=cleaned,
+        hard_errors=hard_errors,
+        warnings=warnings,
+    )

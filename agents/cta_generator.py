@@ -302,3 +302,25 @@ def build_story_outline_hook(
 ) -> str:
     """Backward-compatible single-image hook (no top-left badge)."""
     return build_dynamic_hook_sequence([(bg_image_path, narration)], work_dir, db_path)[0]
+
+
+def overlay_nonblocking_midroll(
+    chapter_mp4: str,
+    lower_third_mov: str,
+    out_mp4: str,
+    start_s: float = 2.0,
+) -> None:
+    """Overlays a 4-second non-blocking subscribe lower-third onto a chapter clip."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", chapter_mp4,
+        "-itsoffset", str(start_s),
+        "-i", lower_third_mov,
+        "-filter_complex",
+        f"[0:v][1:v]overlay=x=60:y=H-h-60:enable='between(t,{start_s},{start_s + 4.0})':eof_action=pass[vout]",
+        "-map", "[vout]", "-map", "0:a",
+        "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+        "-c:a", "copy",
+        out_mp4,
+    ]
+    subprocess.run(cmd, check=True)

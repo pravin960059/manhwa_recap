@@ -58,6 +58,32 @@ class CoverageReport:
         return asdict(self)
 
 
+def is_blank_or_margin_panel(img_bgr: np.ndarray) -> bool:
+    """Reject solid grey/white/black transition strips while keeping dark dramatic panels."""
+    if img_bgr is None or img_bgr.size == 0:
+        return True
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 120:
+        return True
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    std_dev = float(np.std(gray))
+    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    edges = cv2.Canny(gray, 50, 150)
+    edge_ratio = float(np.count_nonzero(edges)) / float(edges.size)
+
+    if std_dev < 14.0 and lap_var < 18.0 and edge_ratio < 0.008:
+        return True
+
+    median_val = float(np.median(gray))
+    uniform_ratio = float(np.mean(np.abs(gray.astype(np.float32) - median_val) < 8.0))
+    if uniform_ratio > 0.965 and edge_ratio < 0.01:
+        return True
+
+    return False
+
+
 def _row_has_ink(strip_gray: np.ndarray, y: int, bg_val: float, tol: float = 14.0) -> bool:
     """Returns True if row y contains non-background ink or edge structure."""
     row = strip_gray[y, :].astype(np.float32)
@@ -329,10 +355,15 @@ def slice_strip_with_coverage(
 
     # 7. Save panel PNGs and map back to page_first / page_last
     shot_records: List[Dict[str, Any]] = []
-    for i, sc in enumerate(safe_crops, start=1):
-        shot_id = f"{chapter_id}_shot_{i:04d}"
+    out_idx = 0
+    for sc in safe_crops:
         panel_crop = stitched_bgr[sc.y:sc.y2, sc.x:sc.x2]
-        out_path = os.path.join(output_panels_dir, f"panel_{i:04d}.png")
+        if len(safe_crops) > 1 and float(np.median(panel_crop)) >= 25.0 and is_blank_or_margin_panel(panel_crop):
+            log.info(f"Skipped blank/margin panel at strip y={sc.y}..{sc.y2}")
+            continue
+        out_idx += 1
+        shot_id = f"{chapter_id}_shot_{out_idx:04d}"
+        out_path = os.path.join(output_panels_dir, f"panel_{out_idx:04d}.png")
         cv2.imwrite(out_path, panel_crop)
 
         # Map strip [sc.y, sc.y2] to original page indices
@@ -351,7 +382,7 @@ def slice_strip_with_coverage(
 
         shot_records.append({
             "shot_id": shot_id,
-            "idx": i,
+            "idx": out_idx,
             "panel_path": os.path.abspath(out_path),
             "crop_x": sc.x,
             "crop_y": sc.y,

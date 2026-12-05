@@ -51,6 +51,25 @@ def clean_ocr_text(raw: str) -> str:
     return " ".join(words)
 
 
+OCR_MAX_WIDTH = 1120  # Preserves small bubble serif/italic glyphs
+
+
+def preprocess_for_ocr(img_bgr):
+    h, w = img_bgr.shape[:2]
+    if w > OCR_MAX_WIDTH:
+        scale = OCR_MAX_WIDTH / float(w)
+        img_bgr = cv2.resize(img_bgr, (OCR_MAX_WIDTH, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    elif w < 720:
+        scale = 720.0 / float(w)
+        img_bgr = cv2.resize(img_bgr, (720, max(1, int(h * scale))), interpolation=cv2.INTER_CUBIC)
+
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    enhanced = cv2.merge((clahe.apply(l), a, b))
+    return cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
+
+
 def extract_panel_ocrs(shot_records: List[Dict[str, Any]], ocr_reader: Any) -> List[Dict[str, Any]]:
     enriched = []
     total = len(shot_records)
@@ -60,10 +79,7 @@ def extract_panel_ocrs(shot_records: List[Dict[str, Any]], ocr_reader: Any) -> L
             try:
                 img = cv2.imread(s["panel_path"])
                 if img is not None:
-                    h, w = img.shape[:2]
-                    if w > 560:
-                        scale = 560.0 / float(w)
-                        img = cv2.resize(img, (560, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+                    img = preprocess_for_ocr(img)
                     res, _ = ocr_reader(img)
                     if res:
                         raw_ocr = " ".join(str(item[1]) for item in res if len(item) >= 2)
@@ -119,14 +135,14 @@ Return ONLY valid JSON: {{"summary": "2-sentence chapter summary", "beats": [{{"
 
 YOUTUBE RETENTION & STORYTELLING RULES:
 1. Write {min(target_beats, max(20, target_beats - 4))} to {target_beats + 4} connected story beats covering the ENTIRE chapter from panel 1 to near panel {len(panels)}.
-2. HOOK & CONTINUITY:
-   - Beat 1 MUST immediately hook the listener or bridge seamlessly from PRIOR CHAPTER CONTEXT (use natural transitions like "Moments later...", "Right where we left off...", or "Meanwhile...").
-   - End the final beat on a sharp micro-cliffhanger or forward tension hook — NEVER say "the chapter ends", "the chapter concludes", or "in this chapter".
-3. RHYTHM & VOICE (NO ROBOTIC SUMMARY):
+2. HOOK & SEAMLESS BINGE CONTINUITY:
+   - Beat 1 MUST bridge directly from PRIOR CHAPTER CONTEXT with concrete action — NEVER say "Right where we left off", "The saga continues", or "In this chapter".
+   - NEVER end intermediate chapters with rhetorical cliffhangers ("What awaits him next?"); state concrete forward momentum.
+3. RHYTHM & VOICE (NO ROBOTIC SUMMARY OR FILLER):
    - Vary sentence length deliberately! Mix punchy 6–10 word impact lines ("Silence hit the hall. Nobody dared move.") with vivid 14–22 word action/tension lines.
-   - Show emotion, stakes, and character reactions ("Every knight in the room froze in disbelief") instead of dry Wikipedia-style plot reporting.
-   - Use natural spoken English with contractions (didn't, wasn't, couldn't) so it sounds like a gripping YouTube narrator.
-   - Keep minor characters simple by role/trait ("the arrogant noble", "the veteran knight") instead of spamming unfamiliar names.
+   - NEVER use vague filler ("A tense confrontation unfolded", "The weight of the situation felt immense"). State a concrete action, named character, or causal plot turn in every beat.
+   - Use natural spoken English with contractions (didn't, wasn't, couldn't).
+   - NEVER output Japanese/Korean honorifics (-sama, -chan, -kun, Onee-chan, hyung, nim) or raw comic SFX (uwoooo!, mmph, ghk!).
 4. STRICT GROUNDING & CLEANLINESS:
    - NEVER invent family/hierarchy relationships not in KNOWN RELATIONS or explicit OCR.
    - NEVER narrate scanlator credits, Discord invites, "to be continued" cards, or website promos.

@@ -154,11 +154,17 @@ When a video underperforms in its first 24–72 hours, inspect:
 4. **OAuth Token Note:**
    - In Google Cloud Testing mode, `token.json` expires every 7 days (`invalid_grant`). Delete `token.json` and run `youtube_uploader.authenticate_youtube()` to refresh browser OAuth.
 
+- **Automated Pre-Upload QA (`agents/qa_gate.py`):** `run_qa_gate` verifies `1920x1080`, `48kHz` stereo audio (when using `master_voice_with_ducked_bgm`), `1280x720` `< 2MB` thumbnail, zero dead/grey frames in the first 30s (`detect_intro_dead_frames`), zero silences `> 1.8s` (`detect_long_silences`), clean `00:00:00` `.srt` quality (`check_srt_quality`), and `validate_upload_metadata`.
+- **Central Channel Config (`config/channel_config.json`):** Stores `binge_playlist_id`, `default_privacy="unlisted"`, `caption_mode="soft_srt"`, title/tag/hashtag limits, and `verify_oauth_before_render()` in `youtube_uploader.py`.
+- **Visual Ingest Guards:** `is_blank_or_margin_panel` in `agents/strip_coverage.py` drops empty grey/white transition strips at slice time, and `clean_visual_watermarks` in `agents/page_triage.py` crops/Telea-inpaints scanlation domain banners.
+- **High-Res OCR & Blocking Script Gate:** `OCR_MAX_WIDTH = 1120` + CLAHE contrast preprocessing in `agents/story_first_recap.py`, paired with `sanitize_and_verify_chapter` in `agents/script_verifier.py` (normalizing aliases, stripping honorifics/SFX/chapter seams, and catching gender-title contradictions).
+- **Audio & Non-Blocking Mid-Roll:** `DEFAULT_EDGE_RATE = "+6%"`, `DEFAULT_EDGE_PITCH = "+0Hz"`, `master_voice_with_ducked_bgm` (`48kHz` stereo AAC `-14 LUFS` with sidechain-ducked BGM) in `agents/audio_engine.py`, and `overlay_nonblocking_midroll` in `agents/cta_generator.py`.
+
 ---
 
 ## 10. Verification
 
-- Run the automated test suite after any pipeline edit:
+- Run the automated test suite after any pipeline edit (includes `tests/test_pipeline_fixes.py`):
   ```powershell
   & "C:\Users\pravi\AppData\Local\Programs\Python\Python312\python.exe" -m pytest tests/
   ```

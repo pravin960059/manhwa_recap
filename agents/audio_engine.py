@@ -51,12 +51,49 @@ DEFAULT_LEXICON = {
     "Karan": "Kah-rahn",
     "Tess": "Tess",
     "Jake": "Jayk",
+    "Manhwa": "Mahn-wah",
+    "Manhua": "Mahn-hwah",
+    "Webtoon": "Web-toon",
+    "Elmheim": "Elm-hime",
+    "Highfreed": "High-freed",
+    "Drasil": "Drah-sill",
 }
 
 DEFAULT_NARRATOR_KOKORO = "am_adam"
 DEFAULT_NARRATOR_EDGE = "en-US-AndrewNeural"
-DEFAULT_EDGE_RATE = "+7%"
-DEFAULT_EDGE_PITCH = "-2Hz"
+DEFAULT_EDGE_RATE = "+6%"
+DEFAULT_EDGE_PITCH = "+0Hz"
+
+
+def master_voice_with_ducked_bgm(
+    voice_wav: str,
+    bgm_loop_mp3: str,
+    out_m4a: str,
+) -> None:
+    """
+    48 kHz stereo AAC @ 192 kbps.
+    Voice sits at -14 LUFS; BGM sits ~16-18 dB underneath and ducks automatically during speech.
+    """
+    filter_complex = (
+        "[0:a]aresample=48000,pan=stereo|c0=c0|c1=c0,"
+        "acompressor=threshold=-20dB:ratio=3:attack=15:release=180,"
+        "asplit=2[v_main][v_sc];"
+        "[1:a]aloop=loop=-1:size=2000000000,aresample=48000,aformat=channel_layouts=stereo,"
+        "highpass=f=70,lowpass=f=9000,volume=-18dB[bgm_base];"
+        "[bgm_base][v_sc]sidechaincompress=threshold=0.025:ratio=6:attack=25:release=350[bgm_duck];"
+        "[v_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        "loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", voice_wav,
+        "-i", bgm_loop_mp3,
+        "-filter_complex", filter_complex,
+        "-map", "[aout]",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        out_m4a,
+    ]
+    subprocess.run(cmd, check=True)
 
 MALE_KOKORO_VOICES = ["am_adam", "am_michael", "am_fenrir", "am_liam", "am_eric", "am_echo"]
 FEMALE_KOKORO_VOICES = ["af_bella", "af_sarah", "af_sky", "af_nicole"]

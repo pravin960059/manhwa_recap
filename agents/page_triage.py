@@ -324,3 +324,50 @@ class PageTriager:
             "review": review,
             "pages": results
         }
+
+
+VISUAL_WATERMARK_RE = re.compile(
+    r"(elftoon|madarascans|asurascans|reaperscans|flamescans|manhuaus|kunmanga|"
+    r"discord\.gg|https?://|\.(com|net|org|gg|io)\b|read\s+at|join\s+our\s+discord)",
+    re.IGNORECASE,
+)
+
+
+def clean_visual_watermarks(img_bgr: np.ndarray, ocr_engine: Any) -> np.ndarray:
+    """Crop edge banners or Telea-inpaint inline scanlation watermarks."""
+    h, w = img_bgr.shape[:2]
+    out = img_bgr.copy()
+    mask = np.zeros((h, w), dtype=np.uint8)
+    top_crop = 0
+    bottom_crop = h
+
+    results, _ = ocr_engine(out)
+    if not results:
+        return out
+
+    for item in results:
+        if len(item) < 3:
+            continue
+        box, text, conf = item[0], item[1], float(item[2])
+        if conf < 0.45 or not VISUAL_WATERMARK_RE.search(text or ""):
+            continue
+        pts = np.array(box, dtype=np.int32)
+        y_min, y_max = int(pts[:, 1].min()), int(pts[:, 1].max())
+        x_min, x_max = int(pts[:, 0].min()), int(pts[:, 0].max())
+
+        if y_max <= int(h * 0.06):
+            top_crop = max(top_crop, y_max + 4)
+        elif y_min >= int(h * 0.94):
+            bottom_crop = min(bottom_crop, y_min - 4)
+        else:
+            x1, y1 = max(0, x_min - 6), max(0, y_min - 6)
+            x2, y2 = min(w, x_max + 6), min(h, y_max + 6)
+            mask[y1:y2, x1:x2] = 255
+
+    if np.count_nonzero(mask) > 0:
+        out = cv2.inpaint(out, mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+
+    if bottom_crop - top_crop >= int(h * 0.75):
+        out = out[top_crop:bottom_crop, :]
+
+    return out
