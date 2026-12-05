@@ -16,13 +16,13 @@ import numpy as np
 
 
 # Constants for panel detection
-MIN_PANEL_HEIGHT = 150  # Increased from 100 to filter noise
-MIN_PANEL_WIDTH = 200   # Minimum width to avoid thin fragments
-MIN_PANEL_AREA = 30000  # Minimum area (px^2) to consider a valid panel
-MIN_GUTTER = 4          # Consecutive background rows to split panels (increased from 3)
-BG_RATIO_THRESH = 0.985 # Background threshold for row detection (increased from 0.98)
-THRESHOLD = 30          # Pixel difference threshold for content detection (increased from 20)
-TRIM_MARGIN = 15        # Margin to keep around content after trimming
+MIN_PANEL_HEIGHT = 250  # Increased to filter small panels
+MIN_PANEL_WIDTH = 300   # Increased to avoid thin fragments
+MIN_PANEL_AREA = 75000  # Increased to reduce panel count
+MIN_GUTTER = 4          # Consecutive background rows to split panels
+BG_RATIO_THRESH = 0.985 # Background threshold for row detection
+THRESHOLD = 30          # Pixel difference threshold for content detection
+TRIM_MARGIN = 35        # Safety margin around content to prevent clipping heads/feet
 TRIM_THRESHOLD = 25     # Pixel diff for trim content detection
 TRIM_BG_RATIO = 0.95    # Background ratio for trim
 
@@ -30,14 +30,12 @@ TRIM_BG_RATIO = 0.95    # Background ratio for trim
 def _detect_bg_color(img):
     """Detect background color from image corners and edges."""
     w, h = img.size
-    # Sample multiple points on edges for more robust detection
     corners = [
         img.getpixel((0, 0)),
         img.getpixel((w - 1, 0)),
         img.getpixel((0, h - 1)),
         img.getpixel((w - 1, h - 1)),
     ]
-    # Also sample mid-edge points
     edges = [
         img.getpixel((w // 2, 0)),
         img.getpixel((w // 2, h - 1)),
@@ -50,9 +48,8 @@ def _detect_bg_color(img):
 
 def trim_whitespace(img_path_or_img, margin=TRIM_MARGIN, threshold=TRIM_THRESHOLD, bg_ratio=TRIM_BG_RATIO):
     """
-    Crop out excess whitespace/gutter area from a panel image.
-    Scans from all 4 edges inward to find the first content row/column.
-    Returns a PIL Image.
+    High-performance NumPy vectorized whitespace trimmer with safety padding.
+    Prevents head/body clipping while operating ~100x faster than pure Python pixel loops.
     """
     if isinstance(img_path_or_img, str):
         img = Image.open(img_path_or_img).convert("RGB")
@@ -63,82 +60,48 @@ def trim_whitespace(img_path_or_img, margin=TRIM_MARGIN, threshold=TRIM_THRESHOL
     if w < MIN_PANEL_WIDTH or h < MIN_PANEL_HEIGHT:
         return img
 
-    bg_color = _detect_bg_color(img)
+    bg_color = np.array(_detect_bg_color(img), dtype=int)
+    arr = np.array(img, dtype=int)  # Shape (H, W, 3)
 
-    def is_content_row(y):
-        """Check if a row has non-background content."""
-        step = max(1, w // 100)
-        non_bg = 0
-        total = 0
-        for x in range(0, w, step):
-            total += 1
-            px = img.getpixel((x, y))
-            diff = sum(abs(px[c] - bg_color[c]) for c in range(3))
-            if diff > threshold:
-                non_bg += 1
-        return non_bg / total > (1 - bg_ratio) if total > 0 else False
+    # Vectorized background difference mask
+    diff = np.abs(arr - bg_color).sum(axis=2)  # Shape (H, W)
+    content_mask = diff > threshold
 
-    def is_content_col(x):
-        """Check if a column has non-background content."""
-        step = max(1, h // 100)
-        non_bg = 0
-        total = 0
-        for y in range(0, h, step):
-            total += 1
-            px = img.getpixel((x, y))
-            diff = sum(abs(px[c] - bg_color[c]) for c in range(3))
-            if diff > threshold:
-                non_bg += 1
-        return non_bg / total > (1 - bg_ratio) if total > 0 else False
+    # Find content bounds row-wise and column-wise
+    row_ratios = content_mask.mean(axis=1)
+    col_ratios = content_mask.mean(axis=0)
 
-    top = 0
-    while top < h - 20 and not is_content_row(top):
-        top += 2
-    bottom = h - 1
-    while bottom > top + 20 and not is_content_row(bottom):
-        bottom -= 2
-    left = 0
-    while left < w - 10 and not is_content_col(left):
-        left += 2
-    right = w - 1
-    while right > left + 10 and not is_content_col(right):
-        right -= 2
+    content_rows = np.where(row_ratios > (1.0 - bg_ratio))[0]
+    content_cols = np.where(col_ratios > (1.0 - bg_ratio))[0]
 
-    top = max(0, top - margin)
-    bottom = min(h, bottom + margin)
-    left = max(0, left - margin)
-    right = min(w, right + margin)
+    if len(content_rows) == 0 or len(content_cols) == 0:
+        return img
+
+    top = max(0, content_rows[0] - margin)
+    bottom = min(h, content_rows[-1] + margin)
+    left = max(0, content_cols[0] - margin)
+    right = min(w, content_cols[-1] + margin)
 
     return img.crop((left, top, right, bottom))
 
 
 def edge_similarity(img1, img2):
     """
-    Compare the bottom edge of img1 with the top edge of img2.
+    Vectorized comparison between the bottom edge of img1 and top edge of img2.
     Returns a similarity score 0.0-1.0 (1.0 = identical).
-    Uses color histogram comparison on the edge strips.
     """
     w1, h1 = img1.size
     w2, h2 = img2.size
-    strip_height = min(10, h1 // 4, h2 // 4)
+    strip_height = min(12, h1 // 4, h2 // 4)
     if strip_height < 2:
         return 0.0
 
-    # Bottom strip of img1, top strip of img2
-    bottom_strip = img1.crop((0, h1 - strip_height, w1, h1)).resize((64, strip_height))
-    top_strip = img2.crop((0, 0, w2, strip_height)).resize((64, strip_height))
-
     try:
-        hist1 = bottom_strip.histogram()
-        hist2 = top_strip.histogram()
-        from math import sqrt
-        score = 0.0
-        for i in range(len(hist1)):
-            score += sqrt(hist1[i] * hist2[i])
-        max_sum = sqrt(sum(h1 * h1 for h1 in hist1)) * sqrt(sum(h2 * h2 for h2 in hist2))
-        if max_sum < 0.001:
-            return 0.0
-        return min(1.0, score / max_sum)
+        arr1 = np.array(img1.crop((0, h1 - strip_height, w1, h1)).resize((128, strip_height)), dtype=float)
+        arr2 = np.array(img2.crop((0, 0, w2, strip_height)).resize((128, strip_height)), dtype=float)
+
+        diff = np.mean(np.abs(arr1 - arr2))
+        return max(0.0, min(1.0, 1.0 - (diff / 200.0)))
     except Exception:
         return 0.0
 
@@ -222,8 +185,8 @@ def merge_panels(panel_paths, start_idx, end_idx, output_dir, base_name="merged"
 
 def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20, protected_ranges=None):
     """
-    Find the row near target_y that is closest to being a solid background row.
-    This avoids cutting characters or speech bubbles in half.
+    High-performance NumPy vectorized search for gutter cut row.
+    Prevents cutting through protected character contours or speech bubbles.
     """
     if protected_ranges is None:
         protected_ranges = []
@@ -232,47 +195,43 @@ def find_best_cut_row(img, bg_color, target_y, window=200, threshold=20, protect
     y_min = max(0, target_y - window)
     y_max = min(height - 1, target_y + window)
 
-    best_ratio = -1.0
-    best_y_list = []
+    if y_max <= y_min:
+        return target_y
 
-    for y in range(y_min, y_max + 1):
-        # Check if this row intersects a protected bubble/character contour
-        is_protected = any(py1 <= y <= py2 for py1, py2 in protected_ranges)
-        if is_protected:
-            continue # Heavily penalize cutting through protected contours
+    crop_img = img.crop((0, y_min, width, y_max + 1))
+    arr = np.array(crop_img, dtype=int)  # Shape (window_h, width, 3)
+    bg = np.array(bg_color, dtype=int)
 
-        bg_pixels = 0
-        step = max(1, width // 200)
-        samples = 0
-        for x in range(0, width, step):
-            pixel = img.getpixel((x, y))
-            diff = sum(abs(pixel[c] - bg_color[c]) for c in range(3))
-            if diff < threshold:
-                bg_pixels += 1
-            samples += 1
-        ratio = bg_pixels / samples if samples > 0 else 1.0
+    # Vectorized background ratio computation
+    diff = np.abs(arr - bg).sum(axis=2)  # Shape (window_h, width)
+    bg_mask = diff < threshold
+    ratios = bg_mask.mean(axis=1)  # Shape (window_h,)
 
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_y_list = [y]
-        elif ratio == best_ratio:
-            best_y_list.append(y)
+    # Apply protection penalty for character/bubble contours
+    for i, y in enumerate(range(y_min, y_max + 1)):
+        if any(py1 <= y <= py2 for py1, py2 in protected_ranges):
+            ratios[i] = -1.0
 
-    if best_y_list:
-        # Return the middle of the best rows to cut in the middle of a gutter
-        return best_y_list[len(best_y_list) // 2]
+    best_ratio = np.max(ratios)
+    if best_ratio >= 0:
+        best_indices = np.where(ratios == best_ratio)[0]
+        middle_idx = best_indices[len(best_indices) // 2]
+        return y_min + int(middle_idx)
+
     return target_y
 
 
 def get_protected_y_ranges(img_pil):
+    """
+    Detects protected Y-ranges (heads, torsos, speech bubbles) using OpenCV contours.
+    Merges ranges within 120px to prevent cutting character heads from bodies.
+    """
     try:
         open_cv_image = np.array(img_pil)
         gray = cv2.cvtColor(open_cv_image, cv2.COLOR_RGB2GRAY)
 
-        # Method 1: Adaptive threshold (catches content on non-white backgrounds)
         adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                           cv2.THRESH_BINARY_INV, 21, 10)
-        # Method 2: Canny edge detection (catches colored characters)
         edges = cv2.Canny(gray, 50, 150)
         edges_dilated = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=2)
 
@@ -282,16 +241,16 @@ def get_protected_y_ranges(img_pil):
         protected = []
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
-            if w > 30 and h > 50:
+            if w > 30 and h > 40:
                 protected.append((y, y + h))
 
-        # Merge close ranges (within 60px) to avoid cutting between head and body
+        # Merge ranges within 120px to keep head, neck, torso, and legs connected
         if protected:
             protected.sort()
             merged = [protected[0]]
             for start, end in protected[1:]:
                 prev_start, prev_end = merged[-1]
-                if start - prev_end < 60:
+                if start - prev_end < 120:
                     merged[-1] = (prev_start, max(prev_end, end))
                 else:
                     merged.append((start, end))
@@ -557,3 +516,53 @@ def post_process_panels(panel_dir, output_dir=None):
 
     print(f"[PANEL CROPPER] Post-processing complete: {len(panel_paths)} panels, {len(merge_groups)} merges")
     return panel_paths, metadata
+
+
+def force_make_panels_same(panels_dir: str, pid1: int = 102, pid2: int = 103, mode: str = "stitch") -> bool:
+    """
+    Force panel pid1 and pid2 to be identical or merged together.
+    - If mode == "copy": Copies panel_pid1 to panel_pid2 so both use the exact same image.
+    - If mode == "stitch": Vertically stitches panel_pid1 and panel_pid2 into one image,
+      and sets both panel_pid1 and panel_pid2 to the stitched image.
+    """
+    import shutil
+    from PIL import Image
+
+    path1 = None
+    path2 = None
+    if os.path.exists(panels_dir):
+        for f in os.listdir(panels_dir):
+            if f"panel_{pid1:04d}" in f or f"panel_{pid1:03d}" in f or f"panel_{pid1}." in f:
+                path1 = os.path.join(panels_dir, f)
+            if f"panel_{pid2:04d}" in f or f"panel_{pid2:03d}" in f or f"panel_{pid2}." in f:
+                path2 = os.path.join(panels_dir, f)
+
+    if not path1:
+        print(f"[PANEL CROPPER] Panel {pid1} not found in {panels_dir}")
+        return False
+
+    if mode == "copy" or not path2:
+        out_p2 = os.path.join(panels_dir, f"panel_{pid2:04d}.png")
+        shutil.copyfile(path1, out_p2)
+        print(f"[PANEL CROPPER] Made panel {pid2} identical to panel {pid1} (copied -> {out_p2})")
+        return True
+
+    if mode == "stitch":
+        try:
+            img1 = Image.open(path1).convert("RGB")
+            img2 = Image.open(path2).convert("RGB")
+            max_w = max(img1.width, img2.width)
+            total_h = img1.height + img2.height
+            stitched = Image.new("RGB", (max_w, total_h), (255, 255, 255))
+            stitched.paste(img1, ((max_w - img1.width) // 2, 0))
+            stitched.paste(img2, ((max_w - img2.width) // 2, img1.height))
+
+            stitched.save(path1)
+            stitched.save(path2)
+            print(f"[PANEL CROPPER] Stitched panels {pid1} & {pid2} into unified vertical image ({max_w}x{total_h})")
+            return True
+        except Exception as e:
+            print(f"[PANEL CROPPER] Error stitching panels {pid1} and {pid2}: {e}")
+            return False
+    return False
+

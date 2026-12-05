@@ -32,16 +32,17 @@ def discover_chapters(start_url, max_chapters=20):
 
 def chapters_in_range(start_url, from_ch, to_ch):
     """Build an explicit list of {num, url} for chapters from_ch..to_ch (inclusive)
-    by templating the chapter number in start_url. Falls back to the single URL if
+    by templating the chapter number in start_url. Falls back to base_url/chapter/N if
     no chapter token is found in the URL."""
     from_ch, to_ch = int(from_ch), int(to_ch)
     if to_ch < from_ch:
         from_ch, to_ch = to_ch, from_ch
-    match = re.search(r'(chapter[-_/])(\d+)', start_url.lower())
+    start_url_clean = start_url.rstrip("/")
+    match = re.search(r'(chapter[-_/])(\d+)', start_url_clean.lower())
     if not match:
-        return [{"num": from_ch, "url": start_url}]
-    prefix = start_url[:match.start(2)]
-    suffix = start_url[match.end(2):]
+        return [{"num": i, "url": f"{start_url_clean}/chapter/{i}"} for i in range(from_ch, to_ch + 1)]
+    prefix = start_url_clean[:match.start(2)]
+    suffix = start_url_clean[match.end(2):]
     return [{"num": i, "url": f"{prefix}{i}{suffix}"} for i in range(from_ch, to_ch + 1)]
 
 
@@ -124,11 +125,25 @@ def scrape_url(url, output_dir, series_name="unknown"):
         return []
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    img_tags = soup.select("#chapter-reader img") or soup.select(".reader-images img") or soup.select("img[src*='chapter']")
+    img_tags = soup.select("#chapter-reader img") or soup.select(".reader-images img") or soup.select("img[src*='chapter']") or soup.select("img[src*='cdn_mangaraw']")
 
     if not img_tags:
         img_tags = soup.find_all("img")
-        img_tags = [img for img in img_tags if img.get("src") and "chapter" in img["src"].lower()]
+        img_tags = [img for img in img_tags if img.get("src") or img.get("data-src")]
+        img_tags = [img for img in img_tags if any(k in (img.get("src") or img.get("data-src") or "").lower() for k in ["chapter", "cdn_mangaraw", "upload", "page"])]
+
+    if not img_tags:
+        # Fallback to mgeko mirror if primary URL failed to provide images
+        ch_num = extract_chapter_number(url)
+        slug = re.sub(r'[^a-z0-9]+', '-', series_name.lower()).strip('-')
+        fallback_url = f"https://www.mgeko.cc/reader/en/{slug}-chapter-{ch_num}/"
+        log.warning(f"No story images found on primary URL. Trying fallback mirror: {fallback_url}")
+        resp_fb = download_page(fallback_url, session)
+        if resp_fb:
+            soup_fb = BeautifulSoup(resp_fb.text, "html.parser")
+            img_tags = [img for img in soup_fb.find_all("img") if any(k in (img.get("src") or img.get("data-src") or "").lower() for k in ["chapter", "cdn_mangaraw", "upload"])]
+            if img_tags:
+                url = fallback_url
 
     if not img_tags:
         log.error(f"No images found on {url}")

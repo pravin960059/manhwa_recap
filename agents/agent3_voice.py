@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 import edge_tts
@@ -172,10 +173,21 @@ def generate_kokoro(kokoro, text, emotion):
     voice_id = voice_config["kokoro_voice"]
     speed = voice_config["speed"]
     
+    config = load_config()
+    default_voice = config.get("kokoro_default_voice", "am_adam")
+    
     # Add natural breath pauses based on punctuation
     processed_text = add_breath_pauses(text)
     
-    samples, sample_rate = kokoro.create(processed_text, voice=voice_id, speed=speed, lang="en-us")
+    try:
+        samples, sample_rate = kokoro.create(processed_text, voice=voice_id, speed=speed, lang="en-us")
+    except Exception as e:
+        if "not found" in str(e) or "available voices" in str(e):
+            log.warning(f"Voice {voice_id} not found in available voices, falling back to {default_voice}")
+            samples, sample_rate = kokoro.create(processed_text, voice=default_voice, speed=speed, lang="en-us")
+        else:
+            raise e
+            
     return samples, sample_rate
 
 

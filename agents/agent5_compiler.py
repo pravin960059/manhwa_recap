@@ -98,47 +98,56 @@ def _find_asset(category, tag):
 
 def _render_clip(ffmpeg, panel_path, audio_paths, group_duration, fps, width, height, focal, zoom_in, zoom_end, out_path, img_w=1920, img_h=1080):
     """
-    Render a single clip with proper Ken Burns effect and clean background.
-    Fixes:
-    - Green border: Use color-corrected background instead of raw panel blur
-    - Proper Ken Burns zoom/pan based on focal point
-    - Smooth vertical pan for tall panels
-    - No boxblur artifacts
+    Render a single clip with sub-pixel Virtual Camera (zero zoompan jitter)
+    with automatic fallback to Ken Burns filter graph.
     """
+    # 1. Preferred: Python Virtual Camera with sub-pixel affine warp (Section 9)
+    try:
+        from agents.virtual_camera import render_shot_clip
+        primary_audio = audio_paths[0] if (audio_paths and os.path.exists(audio_paths[0])) else None
+        stats = render_shot_clip(
+            image_path=panel_path,
+            audio_path=primary_audio,
+            out_video_path=out_path,
+            duration_s=group_duration,
+            ffmpeg_exe=ffmpeg,
+            out_w=width,
+            out_h=height,
+            fps=fps,
+            profile="standard"
+        )
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+            log.info(f"Virtual camera rendered {out_path} (smooth: {stats.get('is_smooth', True)})")
+            return True
+    except Exception as e:
+        log.warning(f"Virtual camera rendering failed ({e}), falling back to legacy filter graph.")
+
+    split_filter = "[0:v]split=2[bg_in][fg_in];"
+    # Background filter: Scale same panel to fill screen and apply gaussian boxblur + brightness dimming for empty sides
+    bg_filter = (
+        f"[bg_in]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+        f"boxblur=25:5,eq=brightness=-0.15:saturation=1.1,setsar=1[bg];"
+    )
     if img_h / img_w > 1.2:
-        # Tall image -> Vertical Pan with Ken Burns zoom
-        # Scale to fit width with room for pan, keep aspect ratio
+        # Tall image -> Fit vertically with smooth vertical pan over Blurred Panel BG
         fg_filter = (
-            f"[raw2]scale=1440:-2:flags=lanczos,setsar=1,"
+            f"[fg_in]scale=-2:{height}:flags=lanczos,pad=max(iw\\,{width}):max(ih\\,{height}):(ow-iw)/2:(oh-ih)/2,setsar=1,"
             f"zoompan=z='if(lte(zoom\\,{zoom_end})\\,zoom+0.0015\\,{zoom_end})':"
             f"x='(iw-{width})/2':y='(ih-{height})*(t/{group_duration})':"
             f"d={int(group_duration * fps)}:s={width}x{height}[fg];"
         )
-        # Clean background: use a solid dark color with subtle vignette instead of blurred panel
-        bg_filter = (
-            f"color=c=0x0a0a0f:s={width}x{height}:d={group_duration:.3f}[bg_raw];"
-            f"[bg_raw]geq='if(lte(sqrt((X-W/2)^2+(Y-H/2)^2)\\,min(W\\,H)/2)\\,"
-            f"16+12*sin(2*PI*X/W)\\,16)'[bg];"
-        )
         overlay_filter = f"[bg][fg]overlay=x='(W-w)/2':y='(H-h)/2'[v]"
     else:
-        # Standard image -> Ken Burns zoom + subtle pan
+        # Standard image -> Fit vertically in screen with Ken Burns zoom over Blurred Panel BG
         fg_filter = (
-            f"[raw2]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={width}:{height},setsar=1,"
+            f"[fg_in]scale=-2:{height}:flags=lanczos,pad=max(iw\\,{width}):max(ih\\,{height}):(ow-iw)/2:(oh-ih)/2,setsar=1,"
             f"zoompan=z='if(lte(zoom\\,{zoom_end})\\,zoom+0.001\\,{zoom_end})':"
             f"x='(iw-{width})/2':y='(ih-{height})/2':"
             f"d={int(group_duration * fps)}:s={width}x{height}[fg];"
         )
-        # Clean background: dark vignette
-        bg_filter = (
-            f"color=c=0x0a0a0f:s={width}x{height}:d={group_duration:.3f}[bg_raw];"
-            f"[bg_raw]geq='if(lte(sqrt((X-W/2)^2+(Y-H/2)^2)\\,min(W\\,H)/2)\\,"
-            f"16+12*sin(2*PI*X/W)\\,16)'[bg];"
-        )
         overlay_filter = f"[bg][fg]overlay=(W-w)/2:(H-h)/2[v]"
 
-    vf = bg_filter + fg_filter + overlay_filter
+    vf = split_filter + bg_filter + fg_filter + overlay_filter
 
     cmd = [ffmpeg, "-y", "-loop", "1", "-framerate", str(fps), "-t", f"{group_duration:.3f}", "-i", panel_path]
 
@@ -157,7 +166,12 @@ def _render_clip(ffmpeg, panel_path, audio_paths, group_duration, fps, width, he
             amix = f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:duration=first:dropout_transition=2,apad,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[amix]"
         cmd += ["-filter_complex", f"{vf}; {amix}", "-map", "[v]", "-map", "[amix]"]
     else:
-        amix = f"anullsrc=r=44100:cl=stereo,aformat=sample_fmts=fltp[amix]"
+        silent_wav = os.path.join("workspace", "silent.wav")
+        if not os.path.exists(silent_wav):
+            from scratch.make_silent_wav import create_silent_wav
+            create_silent_wav(silent_wav)
+        cmd += ["-stream_loop", "-1", "-i", silent_wav]
+        amix = f"[1:a]atrim=0:{group_duration:.3f},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[amix]"
         cmd += ["-filter_complex", f"{vf}; {amix}", "-map", "[v]", "-map", "[amix]"]
 
     cmd += video_encoder_args(ffmpeg, 20)
@@ -171,8 +185,25 @@ def _render_clip(ffmpeg, panel_path, audio_paths, group_duration, fps, width, he
     log.debug(f"Running ffmpeg: {' '.join(cmd)}")
     result = subprocess.run(cmd, capture_output=True, text=True, startupinfo=startupinfo, timeout=600)
     if result.returncode != 0:
-        log.warning(f"Clip render failed: {result.stderr[-500:]}\nCommand was: {' '.join(cmd)}")
-        return False
+        log.warning(f"Hardware clip render failed, retrying with CPU libx264...")
+        # Fallback to libx264 CPU encoder
+        cpu_cmd = []
+        skip_enc = False
+        for arg in cmd:
+            if arg == "-c:v":
+                cpu_cmd.extend(["-c:v", "libx264", "-crf", "20", "-preset", "veryfast"])
+                skip_enc = True
+            elif skip_enc:
+                if arg in ["h264_qsv", "h264_nvenc", "h264_amf", "-preset", "veryfast", "-global_quality", "20"]:
+                    continue
+                skip_enc = False
+                cpu_cmd.append(arg)
+            else:
+                cpu_cmd.append(arg)
+        result = subprocess.run(cpu_cmd, capture_output=True, text=True, startupinfo=startupinfo, timeout=600)
+        if result.returncode != 0:
+            log.warning(f"Clip render failed on fallback: {result.stderr[-500:]}\nCommand was: {' '.join(cpu_cmd)}")
+            return False
     return True
 
 def compile_video(script_json, audio_dir, panels_dir, output_mp4, ass_file=None):
@@ -213,17 +244,27 @@ def compile_video(script_json, audio_dir, panels_dir, output_mp4, ass_file=None)
 
         group_duration = 0.0
         group_audio = []
+        from scratch.make_silent_wav import create_silent_wav
         for orig_idx, panel in group["panels"]:
             voice_path = os.path.join(audio_dir, f"audio_{orig_idx:04d}.wav")
             weight = panel.get("screen_time_weight", 1.0)
             if os.path.exists(voice_path):
                 dur = get_audio_duration(voice_path)
-                if dur <= 0:
-                    dur = 2.0 * weight
-                group_duration += dur + 0.3
-                group_audio.append(voice_path)
+                if dur > 0.05:
+                    group_duration += dur + 0.3
+                    group_audio.append(voice_path)
+                else:
+                    silent_len = 2.0 * weight
+                    temp_silent = os.path.join(audio_dir, f"silent_{orig_idx:04d}.wav")
+                    create_silent_wav(temp_silent, duration_sec=silent_len)
+                    group_duration += silent_len
+                    group_audio.append(temp_silent)
             else:
-                group_duration += 2.0 * weight
+                silent_len = 2.0 * weight
+                temp_silent = os.path.join(audio_dir, f"silent_{orig_idx:04d}.wav")
+                create_silent_wav(temp_silent, duration_sec=silent_len)
+                group_duration += silent_len
+                group_audio.append(temp_silent)
 
         if group_duration <= 0:
             group_duration = 2.0

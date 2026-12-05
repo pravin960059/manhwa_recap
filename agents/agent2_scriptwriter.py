@@ -6,6 +6,7 @@ import re
 from openai import OpenAI
 from agents.common import load_config, get_api_key, check_nim_health, get_logger, call_nim_llm
 import agents.memory as memory
+import concurrent.futures
 
 # Prompt caching integration
 try:
@@ -52,12 +53,25 @@ def get_system_prompt():
 AUDIENCE PSYCHOLOGY & TONE:
 1. SARCASM & WIT: Use a smooth, sarcastic tone. Be dry and slightly cynical, especially during villain monologues or cliché moments (e.g., "Oh great, another speech about how the strong devour the weak. Somebody get this man a diary.").
 2. NO METADATA: NEVER mention authors, scanlation groups, translators, watermarks, or any meta-information. Only narrate the story and context. If a panel contains no story (only credits), use `skip=true`.
-3. CHARACTER NAMES: ALWAYS use character names. NEVER use vague pronouns ("a man", "the warrior", "he") when you can use their name. The panel data includes resolved character identities — USE THEM.
+3. CHARACTER NAMES: ALWAYS use character names from the STORY BIBLE section in the context. NEVER use vague pronouns ("a man", "the warrior", "he") when you can use their name. The context provides CORRECT character names and genders — USE THEM.
 4. PAST REFERENCES: Heavily utilize the provided 'CHARACTER RELATIONSHIP GRAPH' to reference past events and grudges (e.g., "Unlike that time Jinwoo completely embarrassed Thomas...").
 5. PROPORTIONAL PACING: Pivotal panels get weight, transitions get gloss. A chapter with 47 panels does not need 47 equal narrations.
 6. UNCENSORED CONTENT: This is an adult graphic novel/manhwa. Blood, extreme violence, gore, and vulgar/profane language are expected and permitted. Do NOT censor violence or strong language.
 
-CRITICAL: The OCR data you receive has been enhanced with RESOLVED CHARACTER IDENTITIES. The `characters_visible` field in each panel contains ACTUAL CHARACTER NAMES (not generic labels). You MUST use these names in your narration. For example, if a panel shows `characters_visible: ["Bjorn", "Kai"]`, you write "Bjorn charges at Kai" NOT "A man charges at another man".
+CRITICAL: CHARACTER ENFORCEMENT (STORY BIBLE)
+The context you receive includes a "CHARACTERS (Story Bible — USE THESE NAMES):" section. This is the AUTHORITATIVE source for character names and genders. You MUST:
+- Use EXACTLY the names from the Story Bible (e.g., "Arian Shirone" not "the boy" or "the blonde character")
+- Use the CORRECT gender for each character (e.g., Arian Shirone is MALE, not female)
+- Map visual descriptions to canonical names using the alias examples provided
+- NEVER invent new character names — only use names from the Story Bible or the panel OCR data
+- AMBIGUOUS OR UNKNOWN GENDERS: When referencing unknown/unnamed characters or characters with ambiguous/unclear gender (e.g. they look like a boy but might be a girl, or vice versa), do NOT make assumptions. Use gender-neutral or descriptive visual identifiers instead of absolute gender pronouns (e.g., use descriptive terms like "the girl-looking youth", "the youngster with a boyish appearance", "the mysterious figure", or "the long-haired traveler") so you do not make mistakes in the script.
+- DETAILED NARRATION (3-5 MINUTE VIDEOS): To support a 3-5 minute recap, write highly descriptive, detailed narrations. Do not summarize panels or scenes in single short sentences. Expand on the background lore, visual expressions, pacing, and actions within each panel. Each non-skipped panel narration should aim for at least 35-50 words of rich content.
+
+EXAMPLE: If a panel shows a blonde-haired boy, the context might say:
+  Arian Shirone[P,m,ch1+] — 12-year-old boy with blonde hair and blue eyes
+  Aliases: 'Blonde-haired character' -> Arian Shirone, 'Boy' -> Arian Shirone
+
+You MUST write: "Arian Shirone reads the book" NOT "The blonde-haired character reads the book" or "The boy reads the book".
 
 SCENE-AWARE WRITING (CRITICAL):
 The chapter analysis provides a SCENE BREAKDOWN. Each scene has a location, characters present, and action summary. You MUST:
@@ -82,7 +96,7 @@ CRITICAL DIRECTIVE: Generate a tightly paced, 5-7 minute video script (target 80
 3. SEAMLESS OUTRO: End on a suspenseful beat that leads into the next chapter. Do NOT say "Next time on..." or break the fourth wall.
 
 NARRATION VOICE RULES:
-- Use names and designations consistently.
+- Use names and designations consistently from the Story Bible.
 - Weave dialogue into narration naturally — every speech bubble must be referenced, but as integrated narration, not direct quotations.
 - Vary sentence structure by scene: action = short punchy sentences, emotional = slower/flowing, suspense = clipped fragments.
 - NEVER use passive/formal language: no "subsequently", "indeed", "henceforth", "thus".
@@ -91,7 +105,7 @@ NARRATION VOICE RULES:
 - CHARACTER VOICE: Each major and minor characters have distinct personalities — reflect this in how you describe their actions/dialogue
 
 SERIES BIBLE & WORLD RULES:
-- CHARACTER ENFORCEMENT: Always refer to the protagonist by their correct name and gender.
+- CHARACTER ENFORCEMENT: Always refer to the protagonist by their correct name (from Story Bible) and gender.
 - RELATIONSHIPS: Maintain character relationship continuity from the memory context provided. USE the relationship graph dynamically.
 - LORE & POWER LEVELS: Use exact terminology from the lore glossary.
 
@@ -125,6 +139,8 @@ CRITICAL JSON RULES:
         with open(skill_path, "r", encoding="utf-8") as f:
             skill_content = f.read()
         prompt = skill_content + "\n\n" + prompt
+    if os.environ.get("SCRIPT_EXPAND_RETRY") == "true":
+        prompt += "\n\nCRITICAL DIRECTIVE (RETRY EXPANSION): The previous script draft was rejected for being too short. You MUST write highly detailed, long, descriptive narrations for every panel (at least 35-50 words per narration). Describe the environment, character movements, expressions, and provide rich context for the scene. Do NOT write short or summarized narration lines."
     return prompt
 
 # Use cached system prompt for prompt caching (static ~3KB prompt)
@@ -132,19 +148,21 @@ SYSTEM_PROMPT = get_system_prompt()
 
 LOCAL_FALLBACK_PROMPT = """You are a witty narration generator. Given panel data, write one paragraph per panel describing what happens in an engaging, slightly sarcastic tone. Use character names. Keep it under 1000 words total. No JSON wrapping needed — output plain text paragraphs separated by double newlines."""
 
-def _call_nim(client, model, messages):
-    """Traced NIM LLM call with JSON fallback."""
+def _call_nim(client, model, messages, **kwargs):
+    """Traced NIM LLM call with JSON fallback and dynamic temperature."""
+    temp = kwargs.get("temperature", 0.65)
+    max_tokens = kwargs.get("max_tokens", 4096)
     try:
         return call_nim_llm(
             client, model, messages,
-            max_tokens=4096, temperature=0.3,
+            max_tokens=max_tokens, temperature=temp,
             response_format={"type": "json_object"}, timeout=120.0
         )
     except Exception as e:
         log.debug(f"JSON format not supported, retrying without: {e}")
         return call_nim_llm(
             client, model, messages,
-            max_tokens=4096, temperature=0.3, timeout=45.0
+            max_tokens=max_tokens, temperature=temp, timeout=45.0
         )
 
 def _extract_json(content):
@@ -210,23 +228,25 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
             ocr_file_to_use = enhanced_ocr
             log.info(f"Using enhanced OCR with resolved identities: {enhanced_ocr}")
 
-    if not check_nim_health(config):
-        log.warning("NIM not available — using local fallback script generation")
-        with open(ocr_file_to_use, "r", encoding="utf-8") as f:
-            ocr_raw = json.load(f)
-        ocr_data = {str(p.get("panel_id", i+1)): p for i, p in enumerate(ocr_raw)} if isinstance(ocr_raw, list) else ocr_raw
-        result = _generate_local_fallback(ocr_data, "")
-        _save_output(result, output_json, output_txt, series_name, chapter_num, ocr_data)
-        return True
-
     api_key = get_api_key(config)
-    if not api_key:
-        log.error("No NIM API Key found.")
-        sys.exit(1)
+    nim_healthy = check_nim_health(config)
+    
+    nim_base_url = config.get("nim_base_url", "https://integrate.api.nvidia.com/v1")
+    nim_model = config.get("nim_llm_model", "meta/llama-3.1-70b-instruct")
+    fallback_model = config.get("nim_llm_fallback", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+    
+    nim_client = OpenAI(base_url=nim_base_url, api_key=api_key, timeout=600.0) if api_key else None
+    ollama_client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama", timeout=600.0)
 
-    base_url = config.get("nim_base_url", "https://integrate.api.nvidia.com/v1")
-    model = config.get("nim_llm_model", "meta/llama-3.3-70b-instruct")
-    client = OpenAI(base_url=base_url, api_key=api_key)
+    # Primary client selection: use NIM if healthy, else local Ollama
+    if nim_healthy and nim_client:
+        client = nim_client
+        model = nim_model
+    else:
+        log.warning("Local model requested or NIM unavailable — will attempt local model with fallback to NIM API if local fails.")
+        client = ollama_client
+        model = config.get("local_llm_model", "gemma4:e2b-it-qat")
+
 
     with open(ocr_file_to_use, "r", encoding="utf-8") as f:
         ocr_raw = json.load(f)
@@ -254,6 +274,46 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
     mem_ctx = memory.get_context_for_chapter(series_name, chapter_num)
     expanded = memory.get_expanded_context(series_name)
     context_str = ""
+    
+    # ============================================================
+    # STORY BIBLE INJECTION (highest priority — manual overrides)
+    # ============================================================
+    try:
+        from agents.memory import load_story_bible
+        bible = load_story_bible(series_name)
+        if bible and bible.get("characters"):
+            context_str += "--- STORY BIBLE (AUTHORITATIVE CHARACTER SOURCE) ---\n"
+            context_str += "USE THESE EXACT NAMES AND GENDERS. DO NOT DEVIATE.\n\n"
+            
+            # Characters
+            context_str += "CHARACTERS:\n"
+            for char_name, char_info in bible["characters"].items():
+                gender = char_info.get("gender", "unknown")
+                role = char_info.get("role", "minor")
+                desc = char_info.get("description", "")[:100]
+                context_str += f"- {char_name} ({gender}, {role}): {desc}\n"
+            
+            # Aliases mapping
+            aliases = bible.get("character_aliases", {})
+            if aliases:
+                context_str += "\nALIAS MAPPING (VLM description -> canonical name):\n"
+                for alias, canonical in aliases.items():
+                    if canonical:
+                        context_str += f"- '{alias}' = {canonical}\n"
+            
+            # World rules
+            rules = bible.get("world_rules", [])
+            if rules:
+                context_str += "\nWORLD RULES:\n"
+                for rule in rules:
+                    context_str += f"- {rule}\n"
+            
+            context_str += "--- END STORY BIBLE ---\n\n"
+            log.info(f"Injected story bible: {len(bible.get('characters', {}))} characters, "
+                     f"{len(bible.get('character_aliases', {}))} aliases")
+    except Exception as e:
+        log.warning(f"Failed to load story bible: {e}")
+    
     if expanded.strip():
         context_str += expanded + "\n"
 
@@ -316,7 +376,7 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
             context_str += "Scenes:\n"
             for scene in analysis["scene_breakdown"]:
                 chars = ", ".join(scene.get("characters_present", []))
-                context_str += f"  S{scene['scene_id']}: panels {scene.get('panels',[])} | {scene.get('location','?')} | {chars} | {scene.get('action','')}\n"
+                context_str += f"  S{scene.get('scene_id', scene.get('id', '?'))}: panels {scene.get('panels',[])} | {scene.get('location','?')} | {chars} | {scene.get('action','')}\n"
         if analysis.get("resolved_identities"):
             context_str += "Identity Resolutions: "
             context_str += "; ".join(f"{k}={v}" for k, v in analysis["resolved_identities"].items()) + "\n"
@@ -324,13 +384,15 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
             context_str += "OCR Corrections: "
             corrs = [f"P{pid}: {c.get('original','')}→{c.get('corrected','')}"
                      for pid, c in analysis["dialogue_corrections"].items()]
-            context_str += "; ".join(corrs) + "\n"
-
     context_str += "---\n\n"
+    if not nim_healthy or api_key == "ollama":
+        if len(context_str) > 2000:
+            context_str = context_str[:2000] + "\n--- TRUNCATED FOR LOCAL OLLAMA SPEED ---\n"
 
     ocr_keys = sorted(ocr_data.keys(), key=lambda k: int(k))
-    chunk_size = config.get("script_chunk_size", 30)
-    overlap = 5
+    default_chunk_size = 12 if (api_key == "ollama" or not nim_healthy) else 30
+    chunk_size = config.get("script_chunk_size", default_chunk_size)
+    overlap = 3
 
     final_script = []
     final_cliffhanger = ""
@@ -354,25 +416,27 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
             valid_keys.append(k)
     ocr_keys = valid_keys
 
-    for i in range(0, len(ocr_keys), chunk_size):
-        start = max(0, i - overlap) if i > 0 else i
-        end = min(len(ocr_keys), i + chunk_size)
-        chunk_keys = ocr_keys[start:end]
-        chunk_data = {k: ocr_data[k] for k in chunk_keys}
-
+    def _process_chunk_worker(i, chunk_keys, chunk_data, is_first, is_last, overlap, cache):
         ocr_str = json.dumps(chunk_data, indent=2)
-        is_first = (i == 0)
-        is_last = (end >= len(ocr_keys))
-
+        
         # Add scene context for this chunk
         scene_context = ""
         if analysis and analysis.get("scene_breakdown"):
             scenes_in_chunk = []
-            for scene in analysis["scene_breakdown"]:
+            for idx, scene in enumerate(analysis["scene_breakdown"]):
                 scene_panels = scene.get("panels", [])
-                if any(str(p) in chunk_keys for p in scene_panels):
+                panel_matches = False
+                for p in scene_panels:
+                    p_str = str(p)
+                    p_formatted = f"panel_{p:03d}" if isinstance(p, int) else p_str
+                    p_formatted_4 = f"panel_{p:04d}" if isinstance(p, int) else p_str
+                    if p_str in chunk_keys or p_formatted in chunk_keys or p_formatted_4 in chunk_keys:
+                        panel_matches = True
+                        break
+                if panel_matches:
+                    s_id = scene.get('scene_id', scene.get('id', idx + 1))
                     scenes_in_chunk.append(
-                        f"  Scene {scene['scene_id']}: panels {scene_panels} | "
+                        f"  Scene {s_id}: panels {scene_panels} | "
                         f"{scene.get('location','?')} | {', '.join(scene.get('characters_present', []))} | "
                         f"{scene.get('action','')} | mood: {scene.get('mood','?')}"
                     )
@@ -389,10 +453,8 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
         log.info(f"Sending prompt for panels {chunk_keys[0]} to {chunk_keys[-1]}...")
 
         success = False
-        fallback_model = config.get("nim_llm_fallback", "meta/llama-3.3-70b-instruct")
+        fallback_model = config.get("nim_llm_fallback", "meta/llama-3.1-70b-instruct")
         
-        # Build cache key for this chunk
-        cache = get_prompt_cache(series_name) if PROMPT_CACHE_AVAILABLE else None
         cached_response = None
         if cache:
             cached_response = cache.get(SYSTEM_PROMPT, user_prompt, model="auto")
@@ -400,7 +462,6 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
         # Determine task type for model routing
         task_type = "scriptwriting"
         if analysis and analysis.get("scene_breakdown"):
-            scenes_in_chunk = []
             for scene in analysis["scene_breakdown"]:
                 scene_panels = scene.get("panels", [])
                 if any(str(p) in chunk_keys for p in scene_panels):
@@ -411,79 +472,63 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
                     else:
                         task_type = "scriptwriting"
         
+        chunk_script = []
+        c_cliffhanger = ""
+        c_emotion = "neutral"
+        c_intensity = 5
+        c_relationships = []
+
         for attempt in range(config.get("script_max_retries", 3)):
             try:
-                current_model = model if attempt < 2 else fallback_model
+                # Select client and model dynamically
+                if attempt == 0:
+                    current_client = client
+                    current_model = model
+                elif nim_client:
+                    current_client = nim_client
+                    current_model = nim_model if attempt == 1 else fallback_model
+                    log.info(f"Fallback attempt {attempt+1} routing to NVIDIA NIM model {current_model} with full RAG...")
+                else:
+                    current_client = ollama_client
+                    current_model = fallback_model
+
                 log.info(f"Attempt {attempt+1} using model {current_model}...")
                 
-                # Check cache first (on first attempt only)
                 if attempt == 0 and cached_response:
                     log.info("Cache hit! Using cached response.")
                     content = cached_response
-                    script_data = _extract_json(content)
-                    chunk_script = script_data.get("script", [])
-                    success = True
-                    break
-                
-                # Use model router for automatic SLM/LLM selection
-                if MODEL_ROUTER_AVAILABLE and router:
-                    # For simpler tasks (early chunks, transition panels), try SLM first
-                    task_desc = f"Generate script for panels {chunk_keys[0]}-{chunk_keys[-1]}"
-                    decision = router.route(
-                        task_description=task_desc,
-                        context={"panels": len(chunk_keys), "task_type": task_type},
-                        require_capabilities=["generation", "script-writing"] if task_type in ["action_scriptwriting", "emotional_scriptwriting"] else ["generation"],
-                        preferred_tier=ModelTier.LLM
-                    )
-                    
-                    if decision.tier == ModelTier.SLM and MODEL_ROUTER_AVAILABLE:
-                        # Use SLM via router
-                        log.info(f"Routing to SLM: {decision.selected_model} ({decision.reasoning})")
-                        response = router.clients[decision.selected_model].generate(
-                            system_prompt=SYSTEM_PROMPT,
-                            user_prompt=user_prompt,
-                            max_tokens=4096,
-                            temperature=0.3
-                        )
-                        content = response
-                    else:
-                        log.info(f"Attempt {attempt+1} using model {decision.selected_model} ({decision.tier.value})...")
-                        response = _call_nim(client, current_model, [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt}
-                        ])
-                        content = response.choices[0].message.content.strip()
                 else:
-                    response = _call_nim(client, current_model, [
+                    log.info(f"Generating script chunk using model {current_model}...")
+                    # Dynamic temperature decay: 0.65 for initial creative generation, 0.2 for strict JSON retries
+                    temp = 0.65 if attempt == 0 else 0.2
+                    response = _call_nim(current_client, current_model, [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt}
-                    ])
+                    ], temperature=temp, max_tokens=4096)
                     content = response.choices[0].message.content.strip()
+
+                    if cache and attempt == 0:
+                        cache.set(SYSTEM_PROMPT, user_prompt, content, model="auto")
+                        log.info("Cached LLM response for this chunk")
+
                 script_data = _extract_json(content)
                 chunk_script = script_data.get("script", [])
-
-                # Cache successful response
-                if cache and attempt == 0:
-                    cache.set(SYSTEM_PROMPT, user_prompt, content, model="auto")
-                    log.info("Cached LLM response for this chunk")
 
                 if i > 0 and overlap > 0:
                     overlap_count = min(overlap, len(chunk_script))
                     chunk_script = chunk_script[overlap_count:]
                 
-                final_cliffhanger = script_data.get("chapter_ending_cliffhanger", final_cliffhanger)
-                dominant_emotion = script_data.get("dominant_emotion", dominant_emotion)
-                emotion_intensity = script_data.get("emotion_intensity", emotion_intensity)
-                
+                c_cliffhanger = script_data.get("chapter_ending_cliffhanger", "")
+                c_emotion = script_data.get("dominant_emotion", "neutral")
+                c_intensity = script_data.get("emotion_intensity", 5)
                 if script_data.get("relationship_updates"):
-                    all_relationship_updates.extend(script_data["relationship_updates"])
+                    c_relationships.extend(script_data["relationship_updates"])
                 
-                final_script.extend(chunk_script)
                 success = True
                 break
             except Exception as e:
                 log.warning(f"Chunk {i} attempt {attempt+1} failed: {e}")
-                time.sleep(5)
+                time.sleep(3)
 
         if not success:
             log.error(f"Failed to generate script for chunk {i} via NIM. Using local fallback for this chunk.")
@@ -492,10 +537,64 @@ def generate_script(ocr_file, series_name, chapter_num, output_json, output_txt,
             if i > 0 and overlap > 0:
                 overlap_count = min(overlap, len(chunk_script))
                 chunk_script = chunk_script[overlap_count:]
-            final_script.extend(chunk_script)
 
-    final_script.sort(key=lambda p: int(p.get("panel_id", 0)))
-    word_count = sum(len(p.get("narration", "").split()) for p in final_script)
+        return {
+            "index": i,
+            "script": chunk_script,
+            "cliffhanger": c_cliffhanger,
+            "emotion": c_emotion,
+            "intensity": c_intensity,
+            "relationships": c_relationships
+        }
+
+    # Prepare chunks
+    chunk_tasks = []
+    for i in range(0, len(ocr_keys), chunk_size):
+        start = max(0, i - overlap) if i > 0 else i
+        end = min(len(ocr_keys), i + chunk_size)
+        chunk_keys = ocr_keys[start:end]
+        chunk_data = {k: ocr_data[k] for k in chunk_keys}
+        is_first = (i == 0)
+        is_last = (end >= len(ocr_keys))
+        
+        cache = get_prompt_cache(series_name) if PROMPT_CACHE_AVAILABLE else None
+        chunk_tasks.append((i, chunk_keys, chunk_data, is_first, is_last, overlap, cache))
+
+    # Execute chunks (use single worker for local Ollama to avoid thread contention)
+    results = []
+    is_local_ollama = (api_key == "ollama" or not nim_healthy)
+    max_workers = 1 if is_local_ollama else (min(len(chunk_tasks), 4) if len(chunk_tasks) > 0 else 1)
+    log.info(f"Running scriptwriter for {len(chunk_tasks)} chunks with {max_workers} parallel worker(s)...")
+    
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_chunk = {executor.submit(_process_chunk_worker, *task): task for task in chunk_tasks}
+        for future in concurrent.futures.as_completed(future_to_chunk):
+            try:
+                res = future.result()
+                results.append(res)
+            except Exception as e:
+                log.error(f"Worker generated an exception: {e}")
+
+    # Reassemble in order
+    results.sort(key=lambda x: x["index"])
+    for res in results:
+        chunk_items = res.get("script", [])
+        if isinstance(chunk_items, list):
+            for item in chunk_items:
+                if isinstance(item, dict):
+                    final_script.append(item)
+                elif isinstance(item, str) and item.strip():
+                    final_script.append({"panel_id": 0, "narration": item.strip(), "skip": False})
+        if res.get("cliffhanger"):
+            final_cliffhanger = res["cliffhanger"]
+        if res.get("emotion") and res["emotion"] != "neutral":
+            dominant_emotion = res["emotion"]
+        emotion_intensity = max(emotion_intensity, res.get("intensity", 5))
+        if res.get("relationships"):
+            all_relationship_updates.extend(res["relationships"])
+
+    final_script.sort(key=lambda p: int(p.get("panel_id", 0)) if isinstance(p, dict) else 0)
+    word_count = sum(len(p.get("narration", "").split()) if isinstance(p, dict) else len(str(p).split()) for p in final_script)
     log.info(f"Script generated. Word count: ~{word_count}")
 
     result = {

@@ -115,6 +115,33 @@ def extract_panels_yolo(image_path, output_dir, start_index):
     return panel_paths
 
 def get_panels(image_path, output_dir, start_index):
+    # Phase 3: Subject-Safe Seam & Panel Detection (100% Crop Safety Gate)
+    try:
+        from agents.perception_engine import ClassicalPanelDetector, SubjectDetector
+        from agents.crop_validator import validate_and_refine_crops
+        img = cv2.imread(image_path)
+        if img is not None:
+            h, w = img.shape[:2]
+            detector = ClassicalPanelDetector()
+            raw_crops = detector.detect_panels(img)
+            subj_detector = SubjectDetector()
+            subjects = subj_detector.detect_subjects(img)
+            safe_crops = validate_and_refine_crops(raw_crops, subjects, image_width=w, image_height=h)
+            if safe_crops:
+                result = []
+                for idx, sc in enumerate(safe_crops):
+                    panel = img[sc.y:sc.y2, sc.x:sc.x2]
+                    filename = os.path.join(output_dir, f"panel_{start_index + idx:04d}.png")
+                    cv2.imwrite(filename, panel)
+                    result.append({
+                        "path": filename,
+                        "bbox": [sc.x, sc.y, sc.x2, sc.y2],
+                        "type": "subject_safe_crop"
+                    })
+                return result
+    except Exception as e:
+        log.warning(f"Subject-safe detection failed, falling back: {e}")
+
     try:
         cropped = crop_panels(image_path, output_dir, start_index=start_index, enable_merge=True)
         if cropped:
@@ -294,28 +321,34 @@ def _vlm_fallback(ocr_text=""):
     }
 
 METADATA_PATTERNS = [
-    r"next\s*chapter", r"chapter\s*\d+\s*prev", r"chapter\s*end",
-    r"support\s*us", r"join\s*(our\s*)?(discord|patreon)",
-    r"copyright", r"all\s*rights\s*reserved", r"scanlation\s*by",
+    r"next\s*chapter", r"chapter\s*\d+\s*prev", r"chapter\s*end", r"end\s*of\s*chapter",
+    r"support\s*us", r"join\s*(our\s*)?(discord|patreon)", r"patreon", r"discord", r"paypal", r"kofi",
+    r"copyright", r"all\s*rights\s*reserved", r"scanlation\s*by", r"scanlation",
     r"don.t\s*forget\s*to", r"like\s*(and|&)\s*subscribe",
     r"check\s*out\s*our", r"read\s*(more|next)",
     r"prev\s*chapter", r"toc", r"table\s*of\s*contents",
     r"read\s*at", r"visit\s*us", r"follow\s*us",
     r"this\s*chapter\s*brought", r"sponsored",
     r"click\s*here", r"tap\s*here",
-    r"released\s*by", r"translated\s*by",
-    r"asura\s*scans", r"proofreader", r"pr:", r"tl:", r"qc:",
+    r"released\s*by", r"translated\s*by", r"translation",
+    r"asura\s*scans", r"reaper\s*scans", r"flame\s*comics", r"luminous\s*scans", r"void\s*scans", r"zero\s*scans",
+    r"proofreader", r"typesetter", r"cleaner", r"raws", r"pr:", r"tl:", r"qc:", r"ed:",
+    r"author\s*:", r"artist\s*:", r"original\s*story", r"publisher",
+    r"^chapter\s*\d+$", r"^ch\.\s*\d+$", r"to\s*be\s*continued"
 ]
 
 
-def _is_metadata_panel(cleaned_text, vlm_data):
+def _is_metadata_panel(cleaned_text, vlm_data, pidx=0, total_panels=100):
     if vlm_data.get("is_metadata_or_credits", False):
         return True
-    if not cleaned_text.strip():
-        return False
-    for pat in METADATA_PATTERNS:
-        if re.search(pat, cleaned_text, re.IGNORECASE):
+    if pidx == 0 or pidx >= total_panels - 2:
+        txt_low = cleaned_text.lower()
+        if any(kw in txt_low for kw in ["chapter", "credit", "scan", "season", "author", "artist", "end", "discord", "patreon", "support"]):
             return True
+    if cleaned_text.strip():
+        for pat in METADATA_PATTERNS:
+            if re.search(pat, cleaned_text, re.IGNORECASE):
+                return True
     no_chars = not vlm_data.get("characters_visible")
     short = len(cleaned_text) < 40
     no_desc = not vlm_data.get("visual_description", "").strip()
@@ -324,14 +357,14 @@ def _is_metadata_panel(cleaned_text, vlm_data):
     return False
 
 
-def process_single_panel(pidx, panel_info, config, reader, rate_limiter, known_characters=None):
+def process_single_panel(pidx, panel_info, config, reader, rate_limiter, known_characters=None, total_panels=100):
     panel_path = panel_info["path"]
     bbox = panel_info["bbox"]
     panel_w = bbox[2] - bbox[0]
     panel_h = bbox[3] - bbox[1]
 
-    # Skip tiny fragments (metadata banners, watermarks)
-    if panel_w < 100 or panel_h < 50:
+    # Skip tiny fragments or extreme aspect ratio slices (metadata banners, watermarks)
+    if panel_w < 150 or panel_h < 80 or (panel_w * panel_h < 25000):
         return {
             "panel_id": pidx + 1, "panel_type": "metadata",
             "bounding_box": bbox, "dialogue": "", "narration": "", "sfx": "",
@@ -369,7 +402,7 @@ def process_single_panel(pidx, panel_info, config, reader, rate_limiter, known_c
     dialogue, sfx, narration = classify_text_segments(cleaned_text)
 
     vlm_data = describe_image_with_vlm(panel_path, config, rate_limiter, known_characters)
-    is_metadata = _is_metadata_panel(cleaned_text, vlm_data)
+    is_metadata = _is_metadata_panel(cleaned_text, vlm_data, pidx=pidx, total_panels=total_panels)
 
     return {
         "panel_id": pidx + 1,
@@ -469,7 +502,7 @@ def run(scraped_dir=None, output_dir=None, ocr_output=None, project="default", k
     results_dict = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
-            executor.submit(process_single_panel, pidx, panel_info, config, reader, rate_limiter, known_characters): pidx
+            executor.submit(process_single_panel, pidx, panel_info, config, reader, rate_limiter, known_characters, len(panel_list)): pidx
             for pidx, panel_info in enumerate(panel_list)
         }
         for fut in tqdm(as_completed(futures), total=len(panel_list), desc="OCR & VLM"):

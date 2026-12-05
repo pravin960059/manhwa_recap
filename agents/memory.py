@@ -2,11 +2,123 @@
 V2 Project-level persistent memory for character profiles, chapter continuity, and plot state.
 """
 import json
+import logging
 import os
 import re
 from datetime import datetime
 from difflib import SequenceMatcher
 from agents.common import load_config
+
+log = logging.getLogger(__name__)
+
+# ============================================================
+# Story Bible — Manual character overrides (Phase: Boy→Woman Fix)
+# ============================================================
+
+_STORY_BIBLE_CACHE = {}  # series_name -> story_bible dict
+
+def load_story_bible(series_name: str) -> dict:
+    """
+    Load manually curated story bible for a series.
+    
+    The story bible contains:
+    - Correct character names, genders, roles, aliases
+    - Alias mapping (visual descriptions -> canonical names)
+    - Gender corrections to override VLM mistakes
+    - World rules and plot threads
+    
+    Returns empty dict if no story bible exists.
+    """
+    if series_name in _STORY_BIBLE_CACHE:
+        return _STORY_BIBLE_CACHE[series_name]
+    
+    safe_name = re.sub(r'[<>:"/\\|?*]', '_', str(series_name)).strip()
+    bible_path = os.path.join("workspace", "projects", safe_name, "story_bible.json")
+    
+    if not os.path.exists(bible_path):
+        log.debug(f"No story bible found at {bible_path}")
+        _STORY_BIBLE_CACHE[series_name] = {}
+        return {}
+    
+    try:
+        with open(bible_path, "r", encoding="utf-8") as f:
+            bible = json.load(f)
+        _STORY_BIBLE_CACHE[series_name] = bible
+        log.info(f"Loaded story bible for '{series_name}': {len(bible.get('characters', {}))} characters, "
+                 f"{len(bible.get('character_aliases', {}))} aliases")
+        return bible
+    except Exception as e:
+        log.warning(f"Failed to load story bible: {e}")
+        _STORY_BIBLE_CACHE[series_name] = {}
+        return {}
+
+
+def resolve_alias_in_story_bible(name: str, bible: dict) -> str:
+    """
+    Resolve a visual description or alias to canonical character name using story bible.
+    
+    Example: "Blonde-haired character" -> "Arian Shirone"
+    
+    Returns canonical name if found, otherwise returns original name.
+    """
+    if not bible or not name:
+        return name
+    
+    aliases = bible.get("character_aliases", {})
+    
+    # Direct match (case-insensitive)
+    name_lower = name.lower().strip()
+    for alias, canonical in aliases.items():
+        if alias.lower().strip() == name_lower:
+            if canonical is None:
+                return None  # Garbage entry, should be skipped
+            return canonical
+    
+    # Fuzzy match for close variants
+    for alias, canonical in aliases.items():
+        if canonical is None:
+            continue
+        alias_lower = alias.lower().strip()
+        ratio = SequenceMatcher(None, name_lower, alias_lower).ratio()
+        if ratio > 0.85:
+            return canonical
+    
+    return name
+
+
+def get_character_from_bible(name: str, bible: dict) -> dict:
+    """
+    Look up a character in the story bible by name or alias.
+    
+    Returns:
+        dict with gender, role, description if found
+        None if not found
+    """
+    if not bible or not name:
+        return None
+    
+    characters = bible.get("characters", {})
+    
+    # Direct match
+    if name in characters:
+        return characters[name]
+    
+    # Case-insensitive match
+    name_lower = name.lower()
+    for char_name, char_info in characters.items():
+        if char_name.lower() == name_lower:
+            return char_info
+        # Check aliases
+        for alias in char_info.get("aliases", []):
+            if alias.lower() == name_lower:
+                return char_info
+    
+    # Try resolving alias first
+    canonical = resolve_alias_in_story_bible(name, bible)
+    if canonical and canonical in characters:
+        return characters[canonical]
+    
+    return None
 
 
 GENERIC_LABELS = re.compile(
@@ -96,6 +208,261 @@ def _find_duplicate(name, catalog):
     return None
 
 
+# ============================================================
+# Character Identity Resolution (Phase 4: Boy→Woman Fix)
+# ============================================================
+
+def resolve_character_identity(name: str, vlm_gender: str, vlm_role: str,
+                                db_path: str, series_id: int,
+                                confidence: float = 1.0,
+                                series_name: str = None) -> dict:
+    """
+    Resolve character identity against story bible + persistent SQLite catalog.
+    
+    This is the CORE FIX for the "boy→woman" problem:
+    1. CHECK STORY BIBLE FIRST — manual overrides for known characters
+    2. If character exists in DB, use stored gender/role (ignore VLM guess)
+    3. If character is new, use VLM gender but flag if low confidence
+    4. If gender conflict detected, use majority vote to override VLM
+    
+    Args:
+        name: Character name from VLM
+        vlm_gender: Gender guessed by VLM ("male", "female", "unknown")
+        vlm_role: Role guessed by VLM ("protagonist", "antagonist", etc.)
+        db_path: Path to SQLite database
+        series_id: Series ID in database
+        confidence: VLM confidence score (0-1)
+        series_name: Series name for story bible lookup (optional)
+    
+    Returns:
+        dict with:
+        - name: Canonical character name
+        - gender: Resolved gender
+        - role: Resolved role
+        - source: "story_bible" | "database" | "vlm" | "majority_vote"
+        - needs_review: True if gender was overridden or confidence is low
+        - conflict_detected: True if VLM and DB disagree
+    """
+    import sqlite3
+    
+    result = {
+        "name": name,
+        "gender": vlm_gender,
+        "role": vlm_role,
+        "source": "vlm",
+        "needs_review": False,
+        "conflict_detected": False
+    }
+    
+    # ============================================================
+    # STEP 0: CHECK STORY BIBLE FIRST (highest priority override)
+    # ============================================================
+    if series_name:
+        bible = load_story_bible(series_name)
+        if bible:
+            # Try to resolve alias to canonical name
+            canonical = resolve_alias_in_story_bible(name, bible)
+            if canonical is None:
+                # Story bible says this is garbage — skip it
+                log.info(f"Story bible: '{name}' is garbage, skipping")
+                result["name"] = None
+                result["gender"] = None
+                result["role"] = None
+                result["source"] = "story_bible"
+                return result
+            
+            if canonical != name:
+                log.info(f"Story bible: '{name}' -> '{canonical}'")
+                result["name"] = canonical
+                name = canonical
+            
+            # Look up character in story bible
+            char_info = get_character_from_bible(name, bible)
+            if char_info:
+                result["gender"] = char_info.get("gender", vlm_gender)
+                result["role"] = char_info.get("role", vlm_role)
+                result["source"] = "story_bible"
+                log.info(f"Story bible: using gender='{result['gender']}', role='{result['role']}' for '{name}'")
+                return result
+    
+    # ============================================================
+    # STEP 1: CHECK DATABASE (existing character)
+    # ============================================================
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        
+        # Look up existing character in database
+        existing = conn.execute("""
+            SELECT id, name, gender, role, appearance_count
+            FROM characters 
+            WHERE series_id = ? AND LOWER(name) = LOWER(?)
+        """, (series_id, name)).fetchone()
+        
+        if existing:
+            # Character exists in database
+            db_gender = (existing["gender"] or "unknown").lower()
+            db_role = (existing["role"] or "minor").lower()
+            db_appearances = existing["appearance_count"] or 0
+            
+            # Check for gender conflict
+            if db_gender != "unknown" and vlm_gender != "unknown" and db_gender != vlm_gender:
+                # Conflict detected!
+                result["conflict_detected"] = True
+                
+                # Majority vote: if DB has 3+ appearances, override VLM
+                if db_appearances >= 3:
+                    result["gender"] = db_gender
+                    result["role"] = db_role
+                    result["source"] = "majority_vote"
+                    result["needs_review"] = True
+                    
+                    log.warning(
+                        f"Gender conflict for '{name}': VLM says '{vlm_gender}', "
+                        f"DB says '{db_gender}' (based on {db_appearances} appearances). "
+                        f"Using DB gender."
+                    )
+                else:
+                    # Low confidence in DB, use VLM but flag for review
+                    result["gender"] = vlm_gender
+                    result["role"] = vlm_role
+                    result["source"] = "vlm"
+                    result["needs_review"] = True
+                    
+                    log.info(
+                        f"Gender conflict for '{name}': VLM says '{vlm_gender}', "
+                        f"DB says '{db_gender}' (only {db_appearances} appearances). "
+                        f"Using VLM but flagging for review."
+                    )
+            else:
+                # No conflict — use database values
+                result["gender"] = db_gender if db_gender != "unknown" else vlm_gender
+                result["role"] = db_role if db_role != "minor" else vlm_role
+                result["source"] = "database"
+        
+        else:
+            # New character — use VLM values
+            result["source"] = "vlm"
+            
+            # Flag for review if low confidence
+            if confidence < 0.7:
+                result["needs_review"] = True
+                log.info(
+                    f"New character '{name}' with low confidence ({confidence:.2f}). "
+                    f"Flagging for review."
+                )
+        
+        conn.close()
+    
+    except Exception as e:
+        log.warning(f"Failed to resolve character identity: {e}")
+        # Fall back to VLM values
+        result["source"] = "vlm"
+    
+    return result
+
+
+def update_character_in_db(name: str, gender: str, role: str,
+                            db_path: str, series_id: int,
+                            chapter_num: int, appearance_count: int = 1):
+    """
+    Update or insert character in SQLite database.
+    
+    Called after resolve_character_identity() to persist the resolved identity.
+    """
+    import sqlite3
+    
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA foreign_keys = ON")
+        
+        # Verify series exists
+        series = conn.execute(
+            "SELECT id FROM series WHERE id = ?", (series_id,)
+        ).fetchone()
+        if not series:
+            log.warning(f"Series {series_id} not found, cannot update character")
+            conn.close()
+            return
+        
+        # Check if character exists
+        existing = conn.execute("""
+            SELECT id FROM characters 
+            WHERE series_id = ? AND LOWER(name) = LOWER(?)
+        """, (series_id, name)).fetchone()
+        
+        if existing:
+            # Update existing character
+            conn.execute("""
+                UPDATE characters 
+                SET gender = ?, role = ?,
+                    last_appearance_chapter = ?,
+                    appearance_count = appearance_count + ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (gender, role, chapter_num, appearance_count, existing["id"]))
+        else:
+            # Insert new character
+            # Generate compact_key
+            role_code = (role or "minor")[0].upper()
+            gender_code = (gender or "unknown")[0].lower()
+            compact_key = f"{name}[{role_code},{gender_code},ch{chapter_num}]"
+            
+            conn.execute("""
+                INSERT INTO characters (series_id, name, gender, role,
+                    first_appearance_chapter, last_appearance_chapter,
+                    appearance_count, compact_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (series_id, name, gender, role, chapter_num, chapter_num,
+                  appearance_count, compact_key))
+        
+        conn.commit()
+        conn.close()
+    
+    except Exception as e:
+        log.warning(f"Failed to update character in DB: {e}")
+
+
+def prune_low_utility_memories(series_name: str, max_age_chapters: int = 15):
+    """
+    MIRIX & CoALA Utility Decay Pattern:
+    Prunes low-utility, unvalidated transient entries (single appearance, no relationships, >15 chapters old)
+    to maintain high memory density and maximum retrieval speed.
+    """
+    mem = load_memory(series_name)
+    catalog = mem.get("character_catalog", {})
+    current_chapter = mem.get("total_chapters_processed", 1)
+    
+    pruned_count = 0
+    cleaned_catalog = {}
+    
+    for name, info in catalog.items():
+        appearances = info.get("appearances", 1)
+        last_seen = info.get("last_chapter_visible", 1)
+        relationships = info.get("relationships", {})
+        role = info.get("role", "minor").lower()
+        
+        # Calculate utility score
+        recency = 1.0 if (current_chapter - last_seen) <= 3 else (0.5 ** ((current_chapter - last_seen) / 5))
+        freq_score = min(appearances / 5.0, 1.0)
+        importance = 1.0 if role in ["protagonist", "antagonist", "major"] else (0.6 if relationships else 0.2)
+        
+        utility = (0.4 * recency) + (0.3 * freq_score) + (0.3 * importance)
+        
+        if utility < 0.25 and appearances == 1 and not relationships and (current_chapter - last_seen) > max_age_chapters:
+            pruned_count += 1
+            log.debug(f"Pruned low-utility memory entry: '{name}' (utility: {utility:.2f})")
+            continue
+            
+        cleaned_catalog[name] = info
+        
+    mem["character_catalog"] = cleaned_catalog
+    save_memory(series_name, mem)
+    log.info(f"Memory Pruning ({series_name}): Retained {len(cleaned_catalog)} active nodes, pruned {pruned_count} low-utility entries.")
+    return {"retained": len(cleaned_catalog), "pruned": pruned_count}
+
+
 def cleanup_character_catalog(series_name):
     mem = load_memory(series_name)
     catalog = mem.get("character_catalog", {})
@@ -124,6 +491,8 @@ def cleanup_character_catalog(series_name):
             if validate_character_name(e.get("source")) and validate_character_name(e.get("target"))
         ]
     save_memory(series_name, mem)
+    # Automatically run utility decay after catalog cleanup
+    prune_low_utility_memories(series_name)
     return {"kept": len(cleaned), "removed": len(removed), "removed_names": removed}
 
 
@@ -207,8 +576,13 @@ def load_memory(series_name: str):
 
 def save_memory(series_name: str, mem: dict):
     mem["updated_at"] = datetime.now().isoformat()
-    with open(memory_path(series_name), "w", encoding="utf-8") as f:
+    path = memory_path(series_name)
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(mem, f, indent=2)
+    try:
+        export_memory_html(series_name)
+    except Exception as e:
+        log.warning(f"Failed auto-exporting memory graph HTML: {e}")
 
 
 def get_character_catalog(series_name: str) -> dict:
@@ -287,6 +661,15 @@ def update_chapter(series_name: str, chapter_number: int, chapter_data: dict):
             }
 
         mem["character_catalog"][valid_name]["last_chapter_visible"] = chapter_number
+        
+        # Generate compact_key for SQLite
+        char = mem["character_catalog"][valid_name]
+        role = (char.get("role", "minor") or "minor")[0].upper()
+        gender = (char.get("gender", "unknown") or "unknown")[0].lower()
+        first = char.get("first_appeared_chapter", chapter_number)
+        last = char.get("last_chapter_visible", chapter_number)
+        ch_range = f"ch{first}" if first == last else f"ch{first}-{last}"
+        char["compact_key"] = f"{valid_name}[{role},{gender},{ch_range}]"
         
     # 2. Update Locations
     for loc_name, loc_info in chapter_data.get("locations", {}).items():

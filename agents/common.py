@@ -149,7 +149,7 @@ def _trace_llm_span(client, model: str, prompt: str, messages: list, span_name: 
 
 def call_nim_llm(client, model: str, messages: list, **kwargs):
     """
-    Traced wrapper for NIM LLM calls (text-only).
+    Traced wrapper for NIM LLM calls (text-only) with exponential backoff retries.
     Usage: response = call_nim_llm(client, model, messages, max_tokens=4096, temperature=0.3)
     """
     if not messages:
@@ -160,75 +160,104 @@ def call_nim_llm(client, model: str, messages: list, **kwargs):
     
     langfuse, generation = _trace_llm_span(client, model, prompt_text, messages, "call_nim_llm")
     
-    start = time.time()
-    try:
-        response = client.chat.completions.create(
-            model=model, messages=messages, **kwargs
-        )
-        content = response.choices[0].message.content or ""
-        if generation:
-            generation.end(
-                output=content[:2000],
-                usage={
-                    "input": count_tokens(prompt_text),
-                    "output": count_tokens(content)
-                }
+    max_attempts = 4
+    delay = 2.0
+    last_exception = None
+    
+    for attempt in range(1, max_attempts + 1):
+        start = time.time()
+        try:
+            req_timeout = kwargs.pop("timeout", 90.0)
+            response = client.chat.completions.create(
+                model=model, messages=messages, timeout=req_timeout, **kwargs
             )
-            generation.update(end_time=time.time() - start)
-        
-        # Track cost
-        tracker = get_cost_tracker()
-        if tracker:
-            tracker.record(model, count_tokens(prompt_text), count_tokens(content))
-        
-        return response
-    except Exception as e:
-        if generation:
-            generation.end(level="ERROR", status_message=str(e))
-        raise
+            content = response.choices[0].message.content or ""
+            if generation:
+                generation.end(
+                    output=content[:2000],
+                    usage={
+                        "input": count_tokens(prompt_text),
+                        "output": count_tokens(content)
+                    }
+                )
+                generation.update(end_time=time.time() - start)
+            
+            # Track cost
+            tracker = get_cost_tracker()
+            if tracker:
+                tracker.record(model, count_tokens(prompt_text), count_tokens(content))
+            
+            return response
+        except Exception as e:
+            last_exception = e
+            log = get_logger("common")
+            log.warning(f"NIM LLM attempt {attempt}/{max_attempts} failed: {e}")
+            if attempt < max_attempts:
+                log.info(f"Retrying NIM LLM in {delay:.1f} seconds...")
+                time.sleep(delay)
+                delay *= 2.0
+            else:
+                if generation:
+                    generation.end(level="ERROR", status_message=str(e))
+                raise last_exception
 
 
 def call_nim_vlm(client, model: str, prompt: str, base64_image: str, **kwargs):
     """
-    Traced wrapper for NIM VLM calls (vision + text).
+    Traced wrapper for NIM VLM calls (vision + text) with exponential backoff retries.
     Usage: response = call_nim_vlm(client, model, prompt, base64_image, max_tokens=512, temperature=0.2)
     """
     langfuse, generation = _trace_llm_span(client, model, prompt, [{"role": "user", "content": prompt}], "call_nim_vlm")
     
-    start = time.time()
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                ]
-            }],
-            **kwargs
-        )
-        content = response.choices[0].message.content or ""
-        if generation:
-            generation.end(
-                output=content[:2000],
-                usage={
-                    "input": count_tokens(prompt),
-                    "output": count_tokens(content)
-                }
+    max_attempts = 4
+    delay = 2.0
+    last_exception = None
+    
+    for attempt in range(1, max_attempts + 1):
+        start = time.time()
+        try:
+            req_timeout = kwargs.pop("timeout", 90.0)
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
+                    ]
+                }],
+                timeout=req_timeout,
+                **kwargs
             )
-            generation.update(end_time=time.time() - start)
-        
-        # Track cost
-        tracker = get_cost_tracker()
-        if tracker:
-            tracker.record(model, count_tokens(prompt), count_tokens(content))
-        
-        return response
-    except Exception as e:
-        if generation:
-            generation.end(level="ERROR", status_message=str(e))
-        raise
+            content = response.choices[0].message.content or ""
+            if generation:
+                generation.end(
+                    output=content[:2000],
+                    usage={
+                        "input": count_tokens(prompt),
+                        "output": count_tokens(content)
+                    }
+                )
+                generation.update(end_time=time.time() - start)
+            
+            # Track cost
+            tracker = get_cost_tracker()
+            if tracker:
+                tracker.record(model, count_tokens(prompt), count_tokens(content))
+            
+            return response
+        except Exception as e:
+            last_exception = e
+            log = get_logger("common")
+            log.warning(f"NIM VLM attempt {attempt}/{max_attempts} failed: {e}")
+            if attempt < max_attempts:
+                log.info(f"Retrying NIM VLM in {delay:.1f} seconds...")
+                time.sleep(delay)
+                delay *= 2.0
+            else:
+                if generation:
+                    generation.end(level="ERROR", status_message=str(e))
+                raise last_exception
 
 
 def flush_tracing():
